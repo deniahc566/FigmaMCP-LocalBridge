@@ -8,7 +8,7 @@ export function registerAccountTools(server: McpServer, deps: ToolDeps) {
     {
       title: 'Who am I',
       description:
-        'Returns the authenticated Figma user (handle, email, id), how this server authenticates, the tool name prefix, and the status of the companion plugin bridge (which files have the plugin open, their current page and selection). ' +
+        'Returns the authenticated Figma user (handle, email, id), how this server authenticates, the tool name prefix, the status of the companion plugin bridge (which files have the plugin open, their page and selection, plugin version, whether Figma is visible and rendering, what the plugin is running), and the helper libraries available to use_figma. ' +
         `Use this tool when you hit file access or permission errors, rate limits, or when ${toolName(deps.config.toolPrefix, 'use_figma')} cannot find the plugin.`,
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: true },
@@ -24,6 +24,14 @@ export function registerAccountTools(server: McpServer, deps: ToolDeps) {
         }
       } else {
         authError = 'No token configured. Set FIGMA_ACCESS_TOKEN (personal access token) or FIGMA_OAUTH_TOKEN.';
+      }
+      await deps.bridge?.refreshPlugins().catch(() => {});
+      let libs: unknown;
+      try {
+        const list = await deps.libs.list();
+        libs = { dir: deps.libs.dir, count: list.length, names: list.map((l) => l.name).slice(0, 300) };
+      } catch (err) {
+        libs = { dir: deps.libs.dir, error: errorMessage(err) };
       }
       return {
         content: [
@@ -41,6 +49,8 @@ export function registerAccountTools(server: McpServer, deps: ToolDeps) {
                   plugins: deps.bridge.list(),
                 }
               : { listening: false, disabled: true },
+            restFallback: deps.config.restFallback,
+            libs,
           }),
         ],
       };

@@ -41,6 +41,13 @@ export interface Screenshot extends Rendered {
   source: ReadSource;
 }
 
+/**
+ * Thrown before a plugin render when Figma cannot render right now (window hidden or an earlier
+ * export stuck). Not retried over REST: that would spend REST quota on something the user fixes by
+ * bringing Figma to the front.
+ */
+export class RenderUnavailableError extends Error {}
+
 /** Thrown when the node does not exist; never retried against the other source. */
 export class NodeNotFoundError extends FigmaApiError {
   constructor(fileKey: string, nodeId: string) {
@@ -80,29 +87,33 @@ return JSON.stringify({ file, entry });`;
 
 const PLUGIN_PAGES = `return JSON.stringify({ name: figma.root.name, editorType: figma.editorType, pages: figma.root.children.map((p) => ({ id: p.id, name: p.name })) });`;
 
-const PLUGIN_SCREENSHOT = (nodeId: string, maxDimension: number, contentsOnly: boolean) => `
+// Renders go through the plugin's guarded export (refuses at once while an earlier export is stuck)
+// when the plugin build has it.
+const EXPORT = `const __export = (n, o) => (typeof mcp !== 'undefined' && mcp && mcp.exportAsync ? mcp.exportAsync(n, o) : n.exportAsync(o));`;
+
+const PLUGIN_SCREENSHOT = (nodeId: string, maxDimension: number, contentsOnly: boolean) => `${EXPORT}
 const node = await figma.getNodeByIdAsync(${lit(nodeId)});
 if (!node) return null;
 if (node.type === 'PAGE' || node.type === 'DOCUMENT' || !('exportAsync' in node)) throw new Error('Screenshots need a layer such as a frame, not a page.');
 const b = node.absoluteRenderBounds || node.absoluteBoundingBox || { width: node.width, height: node.height };
 const longest = Math.max(b.width, b.height) || ${maxDimension};
 const scale = Math.min(4, Math.max(0.01, ${maxDimension} / longest));
-const png = await node.exportAsync({ format: 'PNG', constraint: { type: 'SCALE', value: scale }, contentsOnly: ${contentsOnly} });
+const png = await __export(node, { format: 'PNG', constraint: { type: 'SCALE', value: scale }, contentsOnly: ${contentsOnly} });
 return { png, width: b.width, height: b.height, scale };`;
 
-const PLUGIN_EXPORT = (nodeId: string, format: string, scale: number) => `
+const PLUGIN_EXPORT = (nodeId: string, format: string, scale: number) => `${EXPORT}
 const node = await figma.getNodeByIdAsync(${lit(nodeId)});
 if (!node) return null;
 const opts = { format: ${lit(format)} };
 if (opts.format === 'PNG' || opts.format === 'JPG') opts.constraint = { type: 'SCALE', value: ${scale} };
-return await node.exportAsync(opts);`;
+return await __export(node, opts);`;
 
-const PLUGIN_SVGS = (ids: string[]) => `
+const PLUGIN_SVGS = (ids: string[]) => `${EXPORT}
 const out = {};
 for (const id of ${lit(ids)}) {
   const n = await figma.getNodeByIdAsync(id);
   if (n && 'exportAsync' in n) {
-    try { out[id] = await n.exportAsync({ format: 'SVG' }); } catch (e) {}
+    try { out[id] = await __export(n, { format: 'SVG' }); } catch (e) { if (/stuck|rendering/.test(String(e))) throw e; }
   }
 }
 return out;`;
@@ -126,13 +137,34 @@ const READ_TIMEOUT_MS = 90_000;
 const RENDER_TIMEOUT_MS = 25_000;
 const RENDER_HINT =
   'Figma pauses rendering while a file is in a background tab or the window is minimized; bring the file to the front in Figma desktop and retry.';
+/** Matches the plugin's own threshold for calling an export stuck. */
+const RENDER_STUCK_MS = 20_000;
 
 export class DesignReader {
   constructor(
     private rest: FigmaRestClient,
     private bridge: PluginBridge | null,
     private assetDir: string,
+    private restFallback: 'auto' | 'off' = 'auto',
   ) {}
+
+  /** Why the plugin cannot render for this file right now, if it cannot. */
+  renderBlocker(fileKey: string): string | undefined {
+    const p = this.bridge?.find(fileKey);
+    if (!p) return undefined;
+    if (p.visible === false) {
+      return 'Figma is hidden, minimized or covered by another window, so it is not rendering. Bring the Figma window to the front (side by side with this app is enough) and retry.';
+    }
+    if (typeof p.renderSince === 'number' && Date.now() - p.renderSince > RENDER_STUCK_MS) {
+      return `An export started ${Math.round((Date.now() - p.renderSince) / 1000)}s ago is stuck in Figma. Bring Figma to the front; if it stays stuck, close the Figma MCP Bridge plugin and run it again.`;
+    }
+    return undefined;
+  }
+
+  private assertCanRender(fileKey: string) {
+    const blocker = this.renderBlocker(fileKey);
+    if (blocker) throw new RenderUnavailableError(blocker);
+  }
 
   /** Where reads for this file will come from right now. */
   source(fileKey: string): ReadSource {
@@ -141,19 +173,22 @@ export class DesignReader {
 
   private async plugin<T>(fileKey: string, code: string, timeoutMs = READ_TIMEOUT_MS): Promise<T> {
     try {
-      const { result } = await this.bridge!.execute(fileKey, code, timeoutMs);
+      // Reads run alongside queued use_figma calls instead of waiting behind them.
+      const { result } = await this.bridge!.execute(fileKey, code, timeoutMs, { exclusive: false, description: 'read' });
       return result as T;
     } catch (err) {
       if (timeoutMs === RENDER_TIMEOUT_MS && /timed out|did not reply/i.test(errorMessage(err))) {
         throw new Error(`The plugin did not finish rendering within ${timeoutMs / 1000}s. ${RENDER_HINT}`);
       }
+      if (/is stuck|stops rendering|not rendering/.test(errorMessage(err))) throw new RenderUnavailableError(errorMessage(err));
       throw err;
     }
   }
 
   /**
    * Try the plugin when it is open in this file, falling back to REST on any plugin failure except
-   * a missing node. When both fail, the error names both causes.
+   * a missing node or a render Figma cannot do right now (or any failure, with FIGMA_REST_FALLBACK=off).
+   * When both fail, the error names both causes.
    */
   private async either<T>(fileKey: string, viaPlugin: () => Promise<T>, viaRest: () => Promise<T>): Promise<T> {
     if (this.source(fileKey) !== 'plugin') return viaRest();
@@ -161,7 +196,10 @@ export class DesignReader {
     try {
       return await viaPlugin();
     } catch (err) {
-      if (err instanceof NodeNotFoundError) throw err;
+      if (err instanceof NodeNotFoundError || err instanceof RenderUnavailableError) throw err;
+      if (this.restFallback === 'off') {
+        throw new Error(`${errorMessage(err)} (FIGMA_REST_FALLBACK=off, so the REST API was not tried.)`);
+      }
       pluginError = err;
     }
     try {
@@ -225,6 +263,7 @@ export class DesignReader {
     return this.either<Screenshot>(
       fileKey,
       async () => {
+        this.assertCanRender(fileKey);
         const res = await this.plugin<{ png: PluginBytes; width: number; height: number; scale: number } | null>(
           fileKey,
           PLUGIN_SCREENSHOT(nodeId, maxDimension, contentsOnly),
@@ -272,6 +311,7 @@ export class DesignReader {
     return this.either<Rendered>(
       fileKey,
       async () => {
+        this.assertCanRender(fileKey);
         const data = bytes(await this.plugin<PluginBytes>(fileKey, PLUGIN_EXPORT(nodeId, format.toUpperCase(), scale), RENDER_TIMEOUT_MS));
         if (!data) throw new NodeNotFoundError(fileKey, nodeId);
         return { data, file: await this.save(fileKey, `export-${nodeId}${vector ? '' : `@${scale}x`}`, format, data) };
@@ -289,6 +329,7 @@ export class DesignReader {
     return this.either(
       fileKey,
       async () => {
+        this.assertCanRender(fileKey);
         const raw = await this.plugin<Record<string, PluginBytes>>(fileKey, PLUGIN_SVGS(nodes.map((n) => n.id)), RENDER_TIMEOUT_MS);
         const out: Record<string, Rendered> = {};
         for (const n of nodes) {

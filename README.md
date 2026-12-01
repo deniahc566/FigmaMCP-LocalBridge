@@ -26,7 +26,7 @@ Figma's REST API is rate-limited per token, and on free plans and view/collab se
 - **Screenshots, exports, SVGs and image fills** are rendered by the plugin and saved under `FIGMA_ASSET_DIR`. Tools then return a local `file` path where the REST path returns a temporary `url`.
 - **`search_design_system`** indexes the file's components, styles and variables (including variables from enabled libraries) inside the plugin.
 - **Fallback:** if a plugin read fails for any reason other than "node not found", the tool falls back to REST, and if both fail the error names both causes. Every response reports its `source` (`plugin` or `rest`).
-- **Keep the file visible.** Figma desktop pauses rendering for a file in a background tab or a minimized window. Data reads still work, but screenshots and exports wait until the file is visible, so they time out after 25 seconds with a hint and then fall back to REST.
+- **Keep the file visible.** Figma desktop pauses rendering for a file in a background tab, a minimized window, or a window fully covered by another one; data reads still work. The plugin tells the server when Figma is hidden, so screenshots, exports and SVGs then fail at once with a hint instead of waiting, and do not fall back to REST (that would spend quota on something fixed by bringing Figma to the front). The same happens once an export has been stuck for 20 seconds. `get_design_context` still returns its code, noting what it could not render. Set `FIGMA_REST_FALLBACK=off` to never use REST while the plugin is open in the file.
 - **Still REST-only:** library usage (`get_libraries`) and dev resources (`get_code_connect_map`). When REST is unavailable, `get_libraries` returns what the plugin can see.
 
 ## Tools
@@ -44,10 +44,22 @@ Names below are shown without the `figma_local_` prefix.
 | `get_code_connect_map` | plugin → REST, dev resources via REST | Maps component instances to the code links attached to their main components as Dev Mode dev resources. |
 | `search_design_system` | plugin → REST | Searches components, styles and variables in the file, plus your team's libraries when `FIGMA_TEAM_ID` is set. |
 | `get_libraries` | REST (partial via plugin) | Libraries the file uses, what the file itself publishes, and (with `FIGMA_TEAM_ID`) team libraries you can add, paginated. |
-| `use_figma` | plugin | Runs JavaScript with the `figma` global. Single expressions return their value, `console.log` output is captured, nodes come back as `{id, name, type}`, and `exportAsync()` bytes come back as images. Each call is one undo step. |
-| `whoami` | REST + plugin | The authenticated user, the auth method, the tool prefix, the bridge mode, and which files have the plugin open (with page and selection). |
+| `use_figma` | plugin | Runs JavaScript with the `figma` global. Single expressions return their value, `console.log` output is captured, nodes come back as `{id, name, type}`, and `exportAsync()` bytes come back as images. Calls run one at a time in arrival order, each as one undo step and one job. `libs` loads helper libraries from files (see below). |
+| `get_job` | plugin | Status and result of a `use_figma` call by job ID, including calls that timed out (their code keeps running in Figma) or lost their connection. Without `jobId` it lists recent jobs; `waitMs` waits for a job to finish. |
+| `upload_assets` | plugin | Puts PNG, JPEG, GIF and SVG files from this computer into the file: as a layer's image fill (`nodeId`) or as new layers placed right of existing content. SVGs become editable vectors. Returns `imageHash` for reuse. |
+| `whoami` | REST + plugin | The authenticated user, the auth method, the tool prefix, the bridge mode, which files have the plugin open (page, selection, plugin version, whether Figma is visible, what it is running), and the helper libraries available. |
 
 `fileKey` also accepts a pasted figma.com URL, and `nodeId` accepts both `1:2` and `1-2`. Branch URLs resolve to the branch key.
+
+### Helper libraries (`libs`)
+
+Code shared by many `use_figma` calls (component builders, token maps) lives as files in `FIGMA_LIB_DIR` (default `~/.figma-mcp/libs`), one library per file: `.js`/`.txt`/`.svg`/`.md` load as strings, `.json` as parsed values; the name is the file name without its extension, percent-encoded where file names cannot hold a character (`:` as `%3A`). Pass `libs: ["my_lib", "app_*"]` and, during that call, `figma.clientStorage.getAsync(name)` returns the file's content (so code written for libraries stored in clientStorage works unchanged), as does `mcp.libs[name]`. Libraries do not count toward the 50,000-character `code` limit or clientStorage's 5 MB cap. To move libraries that earlier sessions stored in clientStorage into files (read-only):
+
+```bash
+node scripts/export-client-storage.mjs --file <FILE_KEY> [--dry-run] [--match "app_*"] [--force]
+```
+
+Agent code also gets `mcp.exportAsync(node, opts)`, which behaves like `node.exportAsync(opts)` but fails at once while Figma is not rendering.
 
 ### Differences from the official server
 
@@ -57,7 +69,8 @@ The official server uses Figma internals that the public API does not expose, so
 - **Variables**: the REST variables endpoint works only on Enterprise plans. On other plans, variable names come from the plugin. Without either one, bound variables are listed as unresolved IDs and raw values are used.
 - **Code Connect**: mappings published with the Figma Code Connect CLI are not readable through the public API. This server reads Dev Mode **dev resources** instead, so link your code components there.
 - **Libraries**: the API does not say which libraries are switched on for a file. `get_libraries` reports the libraries the file actually uses.
-- **Not included**: `create_session`, `create_new_file`, `generate_figma_design`/`html_to_figma`, `upload_assets`, `add_code_connect_map`, `generate_diagram`, Figma Make files, and the official skill resources. Most of what these do can be done through `use_figma`.
+- **Not included**: `create_new_file`, `generate_figma_design`/`html_to_figma`, `add_code_connect_map`, `generate_diagram`, `generate_image`/`generate_vector_illustration`, `get_comments`, shaders, generative plugins, Weave, Figma Make files, and the official skill resources. Most non-AI ones can be done through `use_figma`.
+- **No rollback**: a failing `use_figma` call keeps the changes it made before the error (as one undo step).
 
 ## Setup
 
@@ -152,6 +165,8 @@ When all five ports are taken, a new instance joins one of the listening instanc
 | `FIGMA_BRIDGE_PORTS` | `3850-3854` | Ports to try. If you change them, update `devAllowedDomains` in `plugin/manifest.json` and `PORTS` in `plugin/ui.html` to match. |
 | `FIGMA_BRIDGE_SECRET_FILE` | `~/.figma-mcp/bridge-secret` | Shared secret that relaying instances present. It is created on first use. Every instance must use the same file. |
 | `FIGMA_BRIDGE_TIMEOUT_MS` | `60000` | Default timeout for `use_figma`. |
+| `FIGMA_LIB_DIR` | `~/.figma-mcp/libs` | Folder of helper libraries for `use_figma`'s `libs`. |
+| `FIGMA_REST_FALLBACK` | `auto` | `auto`: fall back to REST when the plugin cannot serve a read, except renders while Figma is hidden or stuck. `off`: never use REST while the plugin is open in the file. |
 | `FIGMA_API_BASE` | `https://api.figma.com` | REST base URL (the tests point it at a mock). |
 
 ## Security
@@ -160,6 +175,10 @@ When all five ports are taken, a new instance joins one of the listening instanc
 - A relaying instance must present the secret from `FIGMA_BRIDGE_SECRET_FILE`, which is readable only by your account. Other users on the same machine cannot send code to your plugin through the loopback port.
 - `use_figma` runs any code the agent sends, with full edit rights in the open file. Each call is a single undo step, but review what the agent is doing in files that matter.
 - The token stays in the server process. The plugin never sees it.
+
+## Agent skill
+
+[`skills/figma-local-bridge`](skills/figma-local-bridge/SKILL.md) is a Claude Code skill in two parts. A **UI/UX design guideline** (`references/design/`): process and principles, layout and spacing, typography (including Vietnamese), colour, icons and imagery, components, a UI pattern library (navigation, overlays, collections, actions, forms, selection, search, feedback, onboarding, commerce, AI, deceptive patterns to avoid, with decision tables), flow patterns (sign-in/OTP, forms, payments, insurance purchase, policy management and claims, embedded offers), UX writing and formats, accessibility, interaction and motion, design systems, flow documentation and handoff, and review checklists with an audit script. And **building in Figma through this bridge**: the workflow (inspect, search the design system, build in re-runnable steps, verify, report), the bridge's contract (queue, jobs, `libs`, `upload_assets`, renders while Figma is hidden), and the Plugin API rules that cause most failures. Copy the folder to `~/.claude/skills/` (all projects) or a project's `.claude/skills/`, and add your own conventions to its section 7.
 
 ## Development
 

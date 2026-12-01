@@ -6,6 +6,7 @@ import { resolveTarget } from '../figma/ids.js';
 import type { DesignReader, Rendered } from '../figma/reader.js';
 import type { FigmaRestClient } from '../figma/rest.js';
 import type { VariableResolver } from '../figma/variables.js';
+import type { LibStore } from '../libs.js';
 import { errorMessage } from '../util.js';
 
 export interface ToolDeps {
@@ -15,6 +16,8 @@ export interface ToolDeps {
   variables: VariableResolver;
   /** Plugin-first reads with REST fallback; use this rather than `rest` for file content. */
   reader: DesignReader;
+  /** Helper libraries that use_figma can load by name. */
+  libs: LibStore;
 }
 
 export type ToolBase =
@@ -28,6 +31,8 @@ export type ToolBase =
   | 'search_design_system'
   | 'get_libraries'
   | 'use_figma'
+  | 'get_job'
+  | 'upload_assets'
   | 'whoami';
 
 /** The registered (prefixed) name of a tool. Use it everywhere a tool is mentioned to the model. */

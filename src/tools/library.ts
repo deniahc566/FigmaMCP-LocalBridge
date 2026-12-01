@@ -44,6 +44,11 @@ return out;`;
 // result-depth limit and keep large files fast.
 const PLUGIN_INDEX = `
 await figma.loadAllPagesAsync();
+// Components never live inside instances, so skip instance internals (much faster on big files).
+// The flag is global to the plugin, so it is restored; this read is queued so no other call sees it.
+const skipBefore = figma.skipInvisibleInstanceChildren;
+figma.skipInvisibleInstanceChildren = true;
+try {
 const pageOf = (n) => { let p = n.parent; while (p && p.type !== 'PAGE') p = p.parent; return p ? p.name : undefined; };
 const components = [];
 for (const n of figma.root.findAllWithCriteria({ types: ['COMPONENT_SET', 'COMPONENT'] })) {
@@ -67,7 +72,10 @@ try {
     }
   }
 } catch (e) {}
-return JSON.stringify({ file: figma.root.name, components, styles, variables });`;
+return JSON.stringify({ file: figma.root.name, components, styles, variables });
+} finally {
+  figma.skipInvisibleInstanceChildren = skipBefore;
+}`;
 
 interface PluginIndex {
   file: string;
@@ -134,7 +142,7 @@ async function buildIndex(deps: ToolDeps, fileKey: string): Promise<{ assets: As
   let fromPlugin = false;
   if (deps.bridge?.hasFile(fileKey)) {
     try {
-      const { result } = await deps.bridge.execute(fileKey, PLUGIN_INDEX, 90_000);
+      const { result } = await deps.bridge.execute(fileKey, PLUGIN_INDEX, 90_000, { description: 'search_design_system index' });
       const idx = JSON.parse(result as string) as PluginIndex;
       fileName = idx.file;
       for (const c of idx.components) {
@@ -225,7 +233,7 @@ async function buildIndex(deps: ToolDeps, fileKey: string): Promise<{ assets: As
   // 3. Variables, unless the plugin index already had them: plugin first, REST on Enterprise as fallback.
   if (!gotVariables && deps.bridge?.hasFile(fileKey)) {
     try {
-      const { result } = await deps.bridge.execute(fileKey, PLUGIN_VARIABLES, 30_000);
+      const { result } = await deps.bridge.execute(fileKey, PLUGIN_VARIABLES, 30_000, { exclusive: false, description: 'read' });
       for (const v of (result ?? []) as any[]) {
         add({ entity: 'variable', name: v.name, type: 'VARIABLE', key: v.key, id: v.id, resolvedType: v.resolvedType, collection: v.collection, library: v.library ?? fileName, libraryKey: v.library ? undefined : fileKey });
       }
@@ -323,7 +331,7 @@ export function registerLibraryTools(server: McpServer, deps: ToolDeps) {
         // Library usage is only visible through REST. When it is unavailable (for example rate
         // limited) but the plugin is open, report the libraries the plugin can see.
         if (!deps.bridge?.hasFile(t.fileKey)) throw err;
-        const { result } = await deps.bridge.execute(t.fileKey, PLUGIN_VARIABLE_LIBRARIES, 20_000);
+        const { result } = await deps.bridge.execute(t.fileKey, PLUGIN_VARIABLE_LIBRARIES, 20_000, { exclusive: false, description: 'read' });
         return {
           content: [
             json({
@@ -423,7 +431,7 @@ export function registerLibraryTools(server: McpServer, deps: ToolDeps) {
       let variableLibraries: unknown;
       if (deps.bridge?.hasFile(t.fileKey)) {
         try {
-          variableLibraries = (await deps.bridge.execute(t.fileKey, PLUGIN_VARIABLE_LIBRARIES, 20_000)).result;
+          variableLibraries = (await deps.bridge.execute(t.fileKey, PLUGIN_VARIABLE_LIBRARIES, 20_000, { exclusive: false, description: 'read' })).result;
         } catch {
           // Optional.
         }
