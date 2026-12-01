@@ -2,7 +2,7 @@
 // running against a mocked `figma` global, relayed over the bridge WebSocket like plugin/ui.html does.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +21,9 @@ const entry = fixture.nodes['1:2'];
 const root = fileURLToPath(new URL('..', import.meta.url));
 const assetDir = path.join(os.tmpdir(), `figma-mcp-e2e-${process.pid}`);
 const secretDir = path.join(os.tmpdir(), `figma-mcp-e2e-secret-${process.pid}`);
+const libDir = path.join(os.tmpdir(), `figma-mcp-e2e-libs-${process.pid}`);
+const uploadDir = path.join(os.tmpdir(), `figma-mcp-e2e-upload-${process.pid}`);
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>';
 
 let api;
 let apiBase;
@@ -92,7 +95,7 @@ function startApi() {
 }
 
 /** Run plugin/code.js with a mocked figma global and relay it to the bridge like ui.html. */
-async function startFakePlugin() {
+async function startFakePlugin(port = BRIDGE_PORT) {
   const src = readFileSync(new URL('../plugin/code.js', import.meta.url), 'utf8');
   let toUi = () => {};
   const vars = {
@@ -120,6 +123,7 @@ async function startFakePlugin() {
     name: raw.name,
     type: raw.type,
     removed: false,
+    fills: [],
     absoluteBoundingBox: raw.absoluteBoundingBox,
     absoluteRenderBounds: raw.absoluteRenderBounds ?? raw.absoluteBoundingBox,
     async exportAsync(opts = {}) {
@@ -131,8 +135,48 @@ async function startFakePlugin() {
       return new Uint8Array(PNG);
     },
   });
+  // Layers the plugin creates (uploads) land on a page that keeps its children, like Figma's.
+  let nextId = 100;
+  const page = {
+    id: '0:1',
+    name: 'Page 1',
+    type: 'PAGE',
+    removed: false,
+    children: [],
+    selection: [{ id: '1:2', name: 'Product Card', type: 'FRAME', removed: false }],
+    appendChild(node) {
+      if (node.parent) node.parent.children = node.parent.children.filter((c) => c !== node);
+      this.children.push(node);
+      node.parent = this;
+    },
+  };
+  const layer = (type, name, width, height) => {
+    const node = {
+      id: `${nextId++}:1`,
+      name,
+      type,
+      removed: false,
+      x: 0,
+      y: 0,
+      width,
+      height,
+      fills: [],
+      parent: null,
+      resize(w, h) {
+        this.width = w;
+        this.height = h;
+      },
+      remove() {
+        this.removed = true;
+      },
+    };
+    page.appendChild(node);
+    return node;
+  };
+  const stored = new Map([['stored_lib', 'from storage']]);
   const figma = {
     failExports: false,
+    skipInvisibleInstanceChildren: false,
     showUI() {},
     ui: { postMessage: (m) => toUi(m), onmessage: null },
     on() {},
@@ -149,8 +193,24 @@ async function startFakePlugin() {
     editorType: 'figma',
     fileKey: FILE_KEY,
     currentUser: { id: 'u1', name: 'Dev' },
-    currentPage: { name: 'Page 1', selection: [{ id: '1:2', name: 'Product Card', type: 'FRAME', removed: false }] },
+    currentPage: page,
+    viewport: { center: { x: 500, y: 300 } },
+    clientStorage: {
+      getAsync: async (k) => stored.get(k),
+      setAsync: async (k, v) => void stored.set(k, v),
+      deleteAsync: async (k) => void stored.delete(k),
+      keysAsync: async () => [...stored.keys()],
+    },
     base64Encode: (u8) => Buffer.from(u8).toString('base64'),
+    base64Decode: (b64) => new Uint8Array(Buffer.from(b64, 'base64')),
+    images: [],
+    createImage(bytes) {
+      const img = { hash: `hash${this.images.length}`, bytes, getSizeAsync: async () => ({ width: 1, height: 1 }) };
+      this.images.push(img);
+      return img;
+    },
+    createFrame: () => layer('FRAME', 'Frame', 100, 100),
+    createNodeFromSvg: () => layer('FRAME', 'Svg', 24, 24),
     commitUndo() {},
     loadAllPagesAsync: async () => {},
     getNodeByIdAsync: async (id) => {
@@ -173,12 +233,12 @@ async function startFakePlugin() {
   };
   new Function('figma', '__html__', src)(figma, '');
 
-  const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   await once(ws, 'open');
   toUi = (m) => ws.send(JSON.stringify(m.payload));
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw.toString());
-    if (msg.type === 'request') figma.ui.onmessage({ type: 'request', port: BRIDGE_PORT, request: msg });
+    if (msg.type === 'request') figma.ui.onmessage({ type: 'request', port, request: msg });
   });
   const welcome = once(ws, 'message');
   figma.ui.onmessage({ type: 'ready' });
@@ -192,7 +252,7 @@ const call = (name, args = {}) => client.callTool({ name: P + name, arguments: a
 const texts = (res) => res.content.filter((c) => c.type === 'text').map((c) => c.text);
 
 /** Start a server instance over stdio. Every instance gets the same bridge port and secret. */
-async function startClient() {
+async function startClient(extraEnv = {}) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ['dist/index.js'],
@@ -204,6 +264,8 @@ async function startClient() {
       FIGMA_BRIDGE_PORTS: String(BRIDGE_PORT),
       FIGMA_BRIDGE_SECRET_FILE: path.join(secretDir, 'bridge-secret'),
       FIGMA_ASSET_DIR: assetDir,
+      FIGMA_LIB_DIR: libDir,
+      ...extraEnv,
     },
     stderr: 'pipe',
   });
@@ -213,6 +275,14 @@ async function startClient() {
 }
 
 before(async () => {
+  mkdirSync(libDir, { recursive: true });
+  writeFileSync(path.join(libDir, 'demo_lib.js'), 'return { twice: (n) => n * 2 };');
+  writeFileSync(path.join(libDir, 'demo_data.json'), '{"color": "#EE0033"}');
+  writeFileSync(path.join(libDir, 'ns%3Akey.txt'), 'colon');
+  mkdirSync(uploadDir, { recursive: true });
+  writeFileSync(path.join(uploadDir, 'photo.png'), PNG);
+  writeFileSync(path.join(uploadDir, 'icon.svg'), SVG);
+  writeFileSync(path.join(uploadDir, 'notes.txt'), 'not an image');
   api = await startApi();
   apiBase = `http://127.0.0.1:${api.address().port}`;
   client = await startClient();
@@ -225,6 +295,8 @@ after(async () => {
   api?.close();
   rmSync(assetDir, { recursive: true, force: true });
   rmSync(secretDir, { recursive: true, force: true });
+  rmSync(libDir, { recursive: true, force: true });
+  rmSync(uploadDir, { recursive: true, force: true });
 });
 
 test('exposes the official tools under the figma_local_ prefix', async () => {
@@ -237,11 +309,13 @@ test('exposes the official tools under the figma_local_ prefix', async () => {
       'get_code_connect_map',
       'get_design_context',
       'get_figjam',
+      'get_job',
       'get_libraries',
       'get_metadata',
       'get_screenshot',
       'get_variable_defs',
       'search_design_system',
+      'upload_assets',
       'use_figma',
       'whoami',
     ].map((n) => P + n),
@@ -438,6 +512,151 @@ test('use_figma refuses a file the plugin is not open in', async () => {
   assert.match(texts(res)[0], /No connected plugin is running in file OTHERFILEKEY/);
 });
 
+const jobIdIn = (s) => s.match(/job ([0-9a-f-]{36})/)?.[1];
+const sendContext = (extra) =>
+  plugin.ws.send(JSON.stringify({ type: 'context', fileName: 'Shop UI', pageName: 'Page 1', selection: [], ...extra }));
+
+test('whoami reports the plugin build, its features and the helper libraries', async () => {
+  const info = JSON.parse(texts(await call('whoami'))[0]);
+  assert.equal(info.bridge.plugins[0].version, '0.2.0');
+  assert.ok(info.bridge.plugins[0].features.includes('jobs'));
+  assert.equal(info.libs.dir, libDir);
+  assert.deepEqual(info.libs.names, ['demo_data', 'demo_lib', 'ns:key']);
+  assert.equal(info.restFallback, 'auto');
+});
+
+test('use_figma serves helper libraries through clientStorage and mcp.libs', async () => {
+  const code = `
+    const AF = Object.getPrototypeOf(async function () {}).constructor;
+    const L = await new AF('figma', await figma.clientStorage.getAsync('demo_lib'))(figma);
+    return {
+      twice: L.twice(21),
+      color: mcp.libs.demo_data.color,
+      colon: await figma.clientStorage.getAsync('ns:key'),
+      stored: await figma.clientStorage.getAsync('stored_lib'),
+      page: figma.currentPage.name,
+    };`;
+  const res = await call('use_figma', { fileKey: FILE_KEY, code, description: 'use libs', libs: ['demo_*', 'ns:key'] });
+  assert.ok(!res.isError, texts(res).join('\n'));
+  assert.deepEqual(JSON.parse(texts(res)[0]), { twice: 42, color: '#EE0033', colon: 'colon', stored: 'from storage', page: 'Page 1' });
+  assert.match(texts(res)[1], /^Ran in "Shop UI", page "Page 1" as job [0-9a-f-]{36}\.$/);
+
+  const missing = await call('use_figma', { fileKey: FILE_KEY, code: '1', description: 'missing lib', libs: ['nope'] });
+  assert.equal(missing.isError, true);
+  assert.match(texts(missing)[0], /No helper library matches "nope" in .* It has: demo_data, demo_lib, ns:key\./);
+});
+
+test('code that declares its own mcp still runs', async () => {
+  const res = await call('use_figma', { fileKey: FILE_KEY, code: 'const mcp = 5; return mcp + 1;', description: 'shadow mcp' });
+  assert.ok(!res.isError, texts(res).join('\n'));
+  assert.equal(texts(res)[0], '6');
+});
+
+test('use_figma calls run one at a time, in order', async () => {
+  const first = call('use_figma', {
+    fileKey: FILE_KEY,
+    code: "globalThis.__order = ['a1']; await new Promise((r) => setTimeout(r, 300)); __order.push('a2'); return 'a';",
+    description: 'slow first',
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const second = call('use_figma', { fileKey: FILE_KEY, code: "__order.push('b'); return __order.join(',');", description: 'second' });
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(texts(a)[0], '"a"');
+  assert.equal(texts(b)[0], '"a1,a2,b"');
+});
+
+test('a call that times out keeps running, and get_job returns its result', async () => {
+  const res = await call('use_figma', {
+    fileKey: FILE_KEY,
+    code: "await new Promise((r) => setTimeout(r, 1500)); return 'late value';",
+    description: 'slow call',
+    timeoutMs: 1000,
+  });
+  assert.equal(res.isError, true);
+  assert.match(texts(res)[0], /timed out after 1s but is still running/);
+  const jobId = jobIdIn(texts(res)[0]);
+  assert.ok(jobId, texts(res)[0]);
+
+  const pending = await call('get_job', { fileKey: FILE_KEY, jobId });
+  assert.equal(JSON.parse(texts(pending)[0]).status, 'running');
+  assert.match(texts(pending)[1], /has not finished yet/);
+
+  const done = await call('get_job', { fileKey: FILE_KEY, jobId, waitMs: 5000 });
+  assert.ok(!done.isError, texts(done).join('\n'));
+  const job = JSON.parse(texts(done)[0]);
+  assert.equal(job.status, 'done');
+  assert.equal(job.timedOut, true);
+  assert.equal(job.finishedAfterTimeout, true);
+  assert.equal(texts(done)[1], '"late value"');
+
+  const list = JSON.parse(texts(await call('get_job', { fileKey: FILE_KEY }))[0]);
+  assert.equal(list.jobs[0].id, jobId);
+  assert.equal(list.jobs[0].description, 'slow call');
+
+  const unknown = await call('get_job', { fileKey: FILE_KEY, jobId: '00000000-0000-0000-0000-000000000000' });
+  assert.equal(unknown.isError, true);
+  assert.match(texts(unknown)[0], /has no job/);
+});
+
+test('upload_assets turns files into image fills and SVG layers', async () => {
+  const before = plugin.figma.images.length;
+  const res = await call('upload_assets', {
+    fileKey: FILE_KEY,
+    assets: [
+      { path: path.join(uploadDir, 'photo.png') },
+      { path: path.join(uploadDir, 'icon.svg'), name: 'Icon' },
+      { path: path.join(uploadDir, 'photo.png'), nodeId: '1:2' },
+      { path: path.join(uploadDir, 'notes.txt') },
+    ],
+    scaleMode: 'FIT',
+  });
+  assert.ok(!res.isError, texts(res).join('\n'));
+  const out = JSON.parse(texts(res)[0]);
+  assert.equal(out.uploaded, 3);
+  assert.equal(out.failed, 1);
+  const [photo, icon, fill, bad] = out.results;
+  assert.deepEqual([photo.ok, photo.format, photo.type, photo.width, photo.height, photo.name], [true, 'png', 'FRAME', 1, 1, 'photo']);
+  assert.ok(photo.imageHash);
+  assert.deepEqual([icon.ok, icon.format, icon.name], [true, 'svg', 'Icon']);
+  assert.deepEqual([fill.ok, fill.id, fill.applied], [true, '1:2', 'fill']);
+  assert.match(bad.error, /unsupported format/);
+  assert.deepEqual(Buffer.from(plugin.figma.images[before].bytes), PNG);
+
+  // New layers go to the right of what is already on the page.
+  const page = plugin.figma.currentPage;
+  const frame = page.children.find((c) => c.id === photo.id);
+  const svg = page.children.find((c) => c.id === icon.id);
+  assert.deepEqual(frame.fills, [{ type: 'IMAGE', imageHash: photo.imageHash, scaleMode: 'FIT' }]);
+  assert.equal(svg.x, frame.x + frame.width + 100);
+});
+
+test('renders fail at once while Figma is hidden, and never fall back to REST', async () => {
+  sendContext({ visible: false });
+  await new Promise((r) => setTimeout(r, 100));
+  try {
+    requests.length = 0;
+    const started = Date.now();
+    const shot = await call('get_screenshot', { fileKey: FILE_KEY, nodeId: '1:2' });
+    assert.equal(shot.isError, true);
+    assert.match(texts(shot)[0], /Figma is hidden, minimized or covered/);
+    assert.ok(Date.now() - started < 5000);
+
+    const ctx = await call('get_design_context', { fileKey: FILE_KEY, nodeId: '1:2' });
+    assert.ok(!ctx.isError, texts(ctx).join('\n'));
+    assert.match(texts(ctx)[1], /SVG assets were not rendered: Figma is hidden/);
+    assert.match(texts(ctx).at(-1), /Screenshot unavailable: Figma is hidden/);
+    assert.deepEqual(fileReads(), [], 'hidden renders must not spend REST quota');
+
+    const info = JSON.parse(texts(await call('whoami'))[0]);
+    assert.equal(info.bridge.plugins[0].visible, false);
+  } finally {
+    sendContext({ visible: true });
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const shot = await call('get_screenshot', { fileKey: FILE_KEY, nodeId: '1:2' });
+  assert.ok(!shot.isError, texts(shot).join('\n'));
+});
+
 test('search_design_system finds components, styles and plugin variables', async () => {
   const res = await call('search_design_system', {
     fileKey: FILE_KEY,
@@ -507,6 +726,17 @@ test('an instance that finds every port taken relays through the listening one',
   assert.deepEqual(fileReads(), [], 'relayed reads go through the plugin, not REST');
 });
 
+test('relayed calls carry helper libraries, and their job IDs work with get_job', async () => {
+  const res = await callRelay('use_figma', { fileKey: FILE_KEY, code: 'return mcp.libs.demo_data.color', description: 'relay libs', libs: ['demo_data'] });
+  assert.ok(!res.isError, texts(res).join('\n'));
+  assert.equal(texts(res)[0], '"#EE0033"');
+  const jobId = jobIdIn(texts(res)[1]);
+  const job = await callRelay('get_job', { fileKey: FILE_KEY, jobId });
+  assert.ok(!job.isError, texts(job).join('\n'));
+  assert.equal(JSON.parse(texts(job)[0]).status, 'done');
+  assert.equal(texts(job)[1], '"#EE0033"');
+});
+
 test('the listening instance refuses relay peers without the secret', async () => {
   const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}`);
   await once(ws, 'open');
@@ -533,4 +763,47 @@ test('the relay takes over the port when the listening instance shuts down', asy
   const res = await callRelay('use_figma', { fileKey: FILE_KEY, code: 'figma.currentPage.name', description: 'page name' });
   assert.ok(!res.isError, texts(res).join('\n'));
   assert.equal(texts(res)[0], '"Page 1"');
+});
+
+test('a current instance works through a host from an older build', async () => {
+  // A host that behaves like 0.1 (no "call", plugin list without versions) with a current plugin,
+  // and a current instance that can only relay through it.
+  const LEGACY_PORT = BRIDGE_PORT + 100;
+  const oldHost = await startClient({ FIGMA_BRIDGE_PORTS: String(LEGACY_PORT), FIGMA_BRIDGE_EMULATE_LEGACY_HOST: '1' });
+  const legacyPlugin = await startFakePlugin(LEGACY_PORT);
+  const peer = await startClient({ FIGMA_BRIDGE_PORTS: String(LEGACY_PORT) });
+  const callPeer = (name, args = {}) => peer.callTool({ name: P + name, arguments: args });
+  try {
+    const before = JSON.parse(texts(await callPeer('whoami'))[0]);
+    assert.equal(before.bridge.mode, 'relay');
+    assert.equal(before.bridge.plugins[0].version, '0.2.0', 'whoami asks the plugin itself behind an old host');
+
+    // Libraries, job IDs and get_job work by wrapping requests in mcp.call().
+    const res = await callPeer('use_figma', { fileKey: FILE_KEY, code: 'return mcp.libs.demo_data.color', description: 'legacy libs', libs: ['demo_data'] });
+    assert.ok(!res.isError, texts(res).join('\n'));
+    assert.equal(texts(res)[0], '"#EE0033"');
+    const jobId = jobIdIn(texts(res)[1]);
+    assert.ok(jobId, texts(res)[1]);
+    const job = await callPeer('get_job', { fileKey: FILE_KEY, jobId });
+    assert.ok(!job.isError, texts(job).join('\n'));
+    assert.equal(JSON.parse(texts(job)[0]).description, 'legacy libs');
+    assert.equal(texts(job)[1], '"#EE0033"');
+
+
+    // A timed-out wrapped call names the plugin's real job, whose late result get_job unwraps.
+    const slow = await callPeer('use_figma', { fileKey: FILE_KEY, code: "await new Promise((r) => setTimeout(r, 1500)); return 'late';", description: 'legacy slow', timeoutMs: 1000 });
+    assert.equal(slow.isError, true);
+    const slowId = jobIdIn(texts(slow)[0]);
+    assert.ok(slowId, texts(slow)[0]);
+    const late = await callPeer('get_job', { fileKey: FILE_KEY, jobId: slowId, waitMs: 5000 });
+    assert.equal(texts(late)[1], '"late"');
+
+    const up = JSON.parse(texts(await callPeer('upload_assets', { fileKey: FILE_KEY, assets: [{ path: path.join(uploadDir, 'photo.png') }] }))[0]);
+    assert.equal(up.uploaded, 1);
+    assert.equal(up.results[0].type, 'FRAME');
+  } finally {
+    legacyPlugin.ws.close();
+    await peer.close();
+    await oldHost.close();
+  }
 });

@@ -24,6 +24,14 @@ export interface Config {
   toolPrefix: string;
   /** Where screenshots and assets rendered by the plugin are saved (the plugin returns bytes, not URLs). */
   assetDir: string;
+  /** Folder of helper libraries that use_figma can load by name (`libs`). */
+  libDir: string;
+  /**
+   * What reads do when the plugin is open in the file but cannot serve them. "auto": fall back to
+   * the REST API, except for renders while Figma is hidden or stuck (those fail at once with a
+   * hint, since REST renders cost quota). "off": never use REST while the plugin is open.
+   */
+  restFallback: 'auto' | 'off';
 }
 
 export const DEFAULT_TOOL_PREFIX = 'figma_local_';
@@ -60,5 +68,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     bridgeTimeoutMs: Number(env.FIGMA_BRIDGE_TIMEOUT_MS) || 60_000,
     toolPrefix: parsePrefix(env.FIGMA_TOOL_PREFIX),
     assetDir: env.FIGMA_ASSET_DIR || path.join(os.tmpdir(), 'figma-mcp-assets'),
+    libDir: env.FIGMA_LIB_DIR || path.join(os.homedir(), '.figma-mcp', 'libs'),
+    restFallback: (env.FIGMA_REST_FALLBACK ?? '').toLowerCase() === 'off' ? 'off' : 'auto',
   };
 }

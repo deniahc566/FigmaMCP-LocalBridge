@@ -16,7 +16,7 @@ async function main() {
   let bridge: PluginBridge | null = null;
   if (config.bridgeEnabled) {
     // Logs its own state: listening, relaying through another instance, or waiting for a free port.
-    bridge = new PluginBridge(config.bridgeHost, config.bridgePorts, config.bridgeSecretFile, log);
+    bridge = new PluginBridge(config.bridgeHost, config.bridgePorts, config.bridgeSecretFile, log, process.env.FIGMA_BRIDGE_EMULATE_LEGACY_HOST === '1');
     await bridge.start();
   }
 

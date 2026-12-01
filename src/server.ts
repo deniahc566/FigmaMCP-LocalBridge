@@ -4,14 +4,16 @@ import type { Config } from './config.js';
 import { DesignReader } from './figma/reader.js';
 import { FigmaRestClient } from './figma/rest.js';
 import { VariableResolver } from './figma/variables.js';
+import { LibStore } from './libs.js';
 import { registerAccountTools } from './tools/account.js';
 import { toolName, type ToolBase, type ToolDeps } from './tools/common.js';
 import { registerDesignTools } from './tools/design.js';
 import { registerLibraryTools } from './tools/library.js';
+import { registerUploadTools } from './tools/upload.js';
 import { registerWriteTools } from './tools/write.js';
 
 export const SERVER_NAME = 'figma-mcp';
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.2.0';
 
 function instructions(prefix: string): string {
   const n = (base: ToolBase) => toolName(prefix, base);
@@ -28,7 +30,10 @@ READ (Figma REST API, needs FIGMA_ACCESS_TOKEN):
 - ${n('search_design_system')}, ${n('get_libraries')}: find components, styles and variables to reuse.
 
 WRITE (companion plugin, needs the "Figma MCP Bridge" plugin running in the file in Figma desktop):
-- ${n('use_figma')}: run Plugin API JavaScript in the open file to create or edit anything.
+- ${n('use_figma')}: run Plugin API JavaScript in the open file to create or edit anything. Calls run one at a time in order. Pass \`libs\` to load helper libraries from the library folder (see ${n('whoami')}).
+- ${n('get_job')}: a ${n('use_figma')} call that timed out keeps running in Figma; read its result here before re-running anything.
+- ${n('upload_assets')}: put PNG, JPEG, GIF or SVG files from this computer into the file (as a layer's fill or new layers).
+Renders (screenshots, exports) need the Figma window visible; when it is hidden they fail at once with a hint instead of waiting.
 
 URLS: for https://figma.com/design/:fileKey/:fileName?node-id=1-2 use fileKey=:fileKey and nodeId=1:2.
 For branch URLs (/design/:fileKey/branch/:branchKey/...) use the branchKey as fileKey. FigJam boards use /board/.
@@ -44,12 +49,14 @@ export function createServer(config: Config, bridge: PluginBridge | null): McpSe
     rest,
     bridge,
     variables: new VariableResolver(rest, bridge),
-    reader: new DesignReader(rest, bridge, config.assetDir),
+    reader: new DesignReader(rest, bridge, config.assetDir, config.restFallback),
+    libs: new LibStore(config.libDir),
   };
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: instructions(config.toolPrefix) });
   registerDesignTools(server, deps);
   registerLibraryTools(server, deps);
   registerWriteTools(server, deps);
+  registerUploadTools(server, deps);
   registerAccountTools(server, deps);
   return server;
 }

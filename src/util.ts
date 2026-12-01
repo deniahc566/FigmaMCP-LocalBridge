@@ -90,6 +90,30 @@ export function sniffFormat(bytes: Buffer): string {
   return 'original';
 }
 
+/** Pixel size of a PNG, GIF or JPEG from its header, or undefined when it cannot be read. */
+export function imageSize(bytes: Buffer, format: string): { width: number; height: number } | undefined {
+  if (format === 'png' && bytes.length >= 24) return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  if (format === 'gif' && bytes.length >= 10) return { width: bytes.readUInt16LE(6), height: bytes.readUInt16LE(8) };
+  if (format === 'jpeg') {
+    // Walk the segments to the first start-of-frame marker (SOF0..SOF15, except DHT/JPG/DAC).
+    let i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] !== 0xff) return undefined;
+      const marker = bytes[i + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        i += 2;
+        continue;
+      }
+      const length = bytes.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { height: bytes.readUInt16BE(i + 5), width: bytes.readUInt16BE(i + 7) };
+      }
+      i += 2 + length;
+    }
+  }
+  return undefined;
+}
+
 export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }

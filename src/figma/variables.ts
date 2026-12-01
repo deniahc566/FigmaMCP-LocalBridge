@@ -71,7 +71,7 @@ export class VariableResolver {
 
     if (this.bridge?.hasFile(fileKey)) {
       try {
-        const { result } = await this.bridge.execute(fileKey, PLUGIN_RESOLVE(ids, consumerNodeId), 20_000);
+        const { result } = await this.bridge.execute(fileKey, PLUGIN_RESOLVE(ids, consumerNodeId), 20_000, { exclusive: false, description: 'read' });
         for (const [id, v] of Object.entries((result ?? {}) as Record<string, any>)) {
           variables.set(id, { id, name: v.name, resolvedType: v.resolvedType, value: formatValue(v.value, v.resolvedType), collection: v.collection, webSyntax: v.webSyntax || undefined });
         }

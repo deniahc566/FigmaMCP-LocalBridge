@@ -5,6 +5,7 @@ import { nodeToXml, pagesToXml } from '../codegen/metadata.js';
 import { collectImageFills, collectSvgNodes, collectVariableIds, isVisible } from '../codegen/nodes.js';
 import { describeEffect, describePaint, visiblePaints } from '../codegen/paint.js';
 import { generateReact, renderModule, type VariableInfo } from '../codegen/react.js';
+import { RenderUnavailableError } from '../figma/reader.js';
 import type { ComponentMeta, FigmaNode, StyleMeta } from '../figma/types.js';
 import { errorMessage, mapLimit, num } from '../util.js';
 import {
@@ -216,8 +217,14 @@ export function registerDesignTools(server: McpServer, deps: ToolDeps) {
       const svgAssets = result.assets.filter((a) => a.kind === 'svg');
       const imageAssets = result.assets.filter((a) => a.kind === 'image');
       const refs = [...new Set(imageAssets.map((a) => a.imageRef).filter((r): r is string => Boolean(r)))];
+      let svgNote = '';
       const [svgs, fills] = await Promise.all([
-        deps.reader.svgs(t.fileKey, svgAssets.map((a) => ({ id: a.nodeId, name: a.varName }))),
+        deps.reader.svgs(t.fileKey, svgAssets.map((a) => ({ id: a.nodeId, name: a.varName }))).catch((err) => {
+          // Code is still useful without rendered icons; say why they are missing.
+          if (!(err instanceof RenderUnavailableError)) throw err;
+          svgNote = `SVG assets were not rendered: ${errorMessage(err)}`;
+          return {} as Awaited<ReturnType<typeof deps.reader.svgs>>;
+        }),
         deps.reader.imageFills(t.fileKey, refs),
       ]);
       for (const a of svgAssets) urls[a.varName] = svgs[a.nodeId]?.file ?? svgs[a.nodeId]?.url ?? null;
@@ -245,6 +252,7 @@ export function registerDesignTools(server: McpServer, deps: ToolDeps) {
             ? 'Asset URLs are temporary (they expire). Download them into the project instead of hot-linking.'
             : '',
         result.truncated ? `Output was truncated after ${MAX_CODE_NODES} layers.` : '',
+        svgNote,
         vars.outcome.note && vars.ids.length ? vars.outcome.note : '',
       ].filter(Boolean);
 

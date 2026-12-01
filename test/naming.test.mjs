@@ -20,7 +20,7 @@ async function toolNames(env) {
 test('defaults to the figma_local_ prefix', async () => {
   const { names } = await toolNames({});
   assert.ok(names.every((n) => n.startsWith('figma_local_')), names.join(', '));
-  assert.equal(names.length, 11);
+  assert.equal(names.length, 13);
 });
 
 test('an empty prefix restores the official tool names', async () => {
