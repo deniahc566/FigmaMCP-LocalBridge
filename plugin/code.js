@@ -7,10 +7,12 @@
 // times out its code keeps running, and its result can still be read later with the `job` method.
 
 const PROTOCOL = 1;
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 // "mcpCall": agent code can reach the plugin's own methods through mcp.call(), which servers use
 // when they relay through an older server build that only passes plain code on.
-const FEATURES = ['queue', 'jobs', 'storage', 'upload', 'renderGuard', 'mcpCall'];
+// "svgRender": while Figma is not rendering, PNG/JPG exports come back as an SVG stand-in that the
+// server draws to PNG, and SVG exports still run.
+const FEATURES = ['queue', 'jobs', 'storage', 'upload', 'renderGuard', 'mcpCall', 'svgRender'];
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 /** Jobs kept for the `job` method; results are kept for the newest few only. */
@@ -143,14 +145,110 @@ let uiVisible = null;
 const HIDDEN_MESSAGE =
   'Figma is hidden, minimized or covered by another window, so it is not rendering. Bring the Figma window to the front (side by side with this app is enough) and retry.';
 
-/** exportAsync that refuses at once while Figma is hidden or an earlier export is stuck, instead of hanging too. */
-async function guardedExport(node, opts) {
-  if (uiVisible === false) throw new Error(HIDDEN_MESSAGE);
+/** How long an export may take while Figma is not rendering before it is reported as failed. */
+const HIDDEN_EXPORT_MS = 20000;
+
+/** Why Figma cannot render right now (hidden, or an earlier export stuck), or null when it can. */
+function renderBlocked() {
+  if (uiVisible === false) return HIDDEN_MESSAGE;
   const oldest = oldestRender();
   if (oldest !== null && Date.now() - oldest > RENDER_STUCK_MS) {
-    throw new Error(
-      `An export started ${Math.round((Date.now() - oldest) / 1000)}s ago has not finished: Figma stops rendering while its window is hidden, minimized or covered. Bring Figma to the front; if exports still hang, close the Figma MCP Bridge plugin and run it again.`,
+    return `An export started ${Math.round((Date.now() - oldest) / 1000)}s ago has not finished: Figma stops rendering while its window is hidden, minimized or covered. Bring Figma to the front; if exports still hang, close the Figma MCP Bridge plugin and run it again.`;
+  }
+  return null;
+}
+
+/** An export run while Figma is not rendering: fails after HIDDEN_EXPORT_MS instead of hanging. */
+function hiddenExport(node, opts, blocked) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`The ${opts.format} export did not finish within ${HIDDEN_EXPORT_MS / 1000}s while Figma is not rendering. ${blocked}`)),
+      HIDDEN_EXPORT_MS,
     );
+    node.exportAsync(opts).then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** Image hashes used by a node and its descendants (fills and strokes), at most `max`. */
+function imageHashes(node, max) {
+  const out = new Set();
+  const visit = (n) => {
+    for (const key of ['fills', 'strokes']) {
+      const paints = n[key];
+      if (!Array.isArray(paints)) continue;
+      for (const p of paints) if (p.type === 'IMAGE' && p.imageHash && out.size < max) out.add(p.imageHash);
+    }
+  };
+  visit(node);
+  if ('findAll' in node) {
+    node.findAll((n) => {
+      if (out.size < max) visit(n);
+      return false;
+    });
+  }
+  return [...out];
+}
+
+/**
+ * While Figma is not rendering it has not decoded images it has not drawn, and an SVG export then
+ * treats each one as a 1x1 square: no size on the <image>, wrong proportions, image adjustments
+ * (exposure, saturation…) missing. Asking for each image's size first makes the export correct
+ * (verified live). Never throws; gives up waiting after 10 s.
+ */
+async function prepareImages(node) {
+  try {
+    const hashes = imageHashes(node, 300);
+    if (!hashes.length) return;
+    const sizes = hashes.map((h) => {
+      try {
+        const img = figma.getImageByHash(h);
+        return img && typeof img.getSizeAsync === 'function' ? img.getSizeAsync().catch(() => null) : null;
+      } catch (e) {
+        return null;
+      }
+    });
+    await Promise.race([Promise.all(sizes), new Promise((resolve) => setTimeout(resolve, 10000))]);
+  } catch (e) {
+    // The export still runs; the server draws unsized images at the size the export assumed.
+  }
+}
+
+/**
+ * exportAsync that keeps working while Figma is hidden or an earlier export is stuck, when image
+ * exports would hang. SVG (and JSON) exports do not need Figma's renderer, so they still run. A PNG
+ * or JPG export becomes an SVG export returned as a stand-in, {__mcpRender: 'svg', svg, constraint},
+ * which the server draws to PNG when it is returned; it is not image bytes, so code that needs real
+ * bytes inside Figma (figma.createImage) should check mcp.visible first. Other formats (PDF) fail at
+ * once with a hint.
+ */
+async function guardedExport(node, opts) {
+  const o = opts || {};
+  const format = o.format || 'PNG';
+  const blocked = renderBlocked();
+  if (blocked) {
+    if (format === 'JSON_REST_V1') return hiddenExport(node, o, blocked);
+    if (format === 'SVG' || format === 'SVG_STRING') {
+      await prepareImages(node);
+      return hiddenExport(node, o, blocked);
+    }
+    if (format === 'PNG' || format === 'JPG') {
+      await prepareImages(node);
+      const svgOpts = { format: 'SVG', svgOutlineText: true, svgIdAttribute: false };
+      if (o.contentsOnly !== undefined) svgOpts.contentsOnly = o.contentsOnly;
+      if (o.useAbsoluteBounds !== undefined) svgOpts.useAbsoluteBounds = o.useAbsoluteBounds;
+      const svg = await hiddenExport(node, svgOpts, blocked);
+      return { __mcpRender: 'svg', requested: format, constraint: o.constraint || null, svg };
+    }
+    throw new Error(blocked);
   }
   const id = ++renderSeq;
   const first = pendingRenders.size === 0;

@@ -95,8 +95,8 @@ function startApi() {
 }
 
 /** Run plugin/code.js with a mocked figma global and relay it to the bridge like ui.html. */
-async function startFakePlugin(port = BRIDGE_PORT) {
-  const src = readFileSync(new URL('../plugin/code.js', import.meta.url), 'utf8');
+async function startFakePlugin(port = BRIDGE_PORT, transform = (code) => code) {
+  const src = transform(readFileSync(new URL('../plugin/code.js', import.meta.url), 'utf8'));
   let toUi = () => {};
   const vars = {
     'VariableID:1:5': { name: 'Surface/Default', resolvedType: 'COLOR', value: { r: 1, g: 1, b: 1, a: 1 } },
@@ -123,7 +123,20 @@ async function startFakePlugin(port = BRIDGE_PORT) {
     name: raw.name,
     type: raw.type,
     removed: false,
-    fills: [],
+    // Image fills carry an imageHash in the Plugin API where REST has an imageRef.
+    fills: (raw.fills ?? []).map((p) => (p.type === 'IMAGE' ? { ...p, imageHash: p.imageRef } : p)),
+    findAll(match) {
+      const out = [];
+      const walk = (r) => {
+        for (const c of r.children ?? []) {
+          const p = nodeProxy(c);
+          if (match(p)) out.push(p);
+          walk(c);
+        }
+      };
+      walk(raw);
+      return out;
+    },
     absoluteBoundingBox: raw.absoluteBoundingBox,
     absoluteRenderBounds: raw.absoluteRenderBounds ?? raw.absoluteBoundingBox,
     async exportAsync(opts = {}) {
@@ -131,7 +144,13 @@ async function startFakePlugin(port = BRIDGE_PORT) {
         if (figma.failExports) throw new Error('export failed');
         return { document: structuredClone(raw), components: entry.components, componentSets: entry.componentSets, styles: entry.styles, schemaVersion: 0 };
       }
-      if (opts.format === 'SVG') return new Uint8Array(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+      if (opts.format === 'SVG') {
+        figma.svgExports.push(opts);
+        const b = raw.absoluteBoundingBox ?? { width: 24, height: 24 };
+        return new Uint8Array(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${b.width}" height="${b.height}" viewBox="0 0 ${b.width} ${b.height}"><rect width="${b.width}" height="${b.height}" fill="#E03"/></svg>`));
+      }
+      // Like Figma desktop, image exports cannot finish while it is not rendering.
+      if (figma.rendering === false) throw new Error(`mock: ${opts.format} export while Figma is not rendering would hang`);
       return new Uint8Array(PNG);
     },
   });
@@ -176,6 +195,8 @@ async function startFakePlugin(port = BRIDGE_PORT) {
   const stored = new Map([['stored_lib', 'from storage']]);
   const figma = {
     failExports: false,
+    rendering: true,
+    svgExports: [],
     skipInvisibleInstanceChildren: false,
     showUI() {},
     ui: { postMessage: (m) => toUi(m), onmessage: null },
@@ -217,7 +238,17 @@ async function startFakePlugin(port = BRIDGE_PORT) {
       const raw = find(id);
       return raw ? nodeProxy(raw) : null;
     },
-    getImageByHash: (hash) => (hash === 'abc123' ? { getBytesAsync: async () => new Uint8Array(JPEG) } : null),
+    sizeRequests: [],
+    getImageByHash: (hash) =>
+      hash === 'abc123'
+        ? {
+            getBytesAsync: async () => new Uint8Array(JPEG),
+            getSizeAsync: async () => {
+              figma.sizeRequests.push(hash);
+              return { width: 640, height: 480 };
+            },
+          }
+        : null,
     getLocalPaintStylesAsync: async () => [],
     getLocalTextStylesAsync: async () => [{ id: 'S:title', key: 'k1', name: 'Heading/H3', description: '' }],
     getLocalEffectStylesAsync: async () => [{ id: 'S:shadow', key: 'k2', name: 'Elevation/Card', description: '' }],
@@ -518,7 +549,8 @@ const sendContext = (extra) =>
 
 test('whoami reports the plugin build, its features and the helper libraries', async () => {
   const info = JSON.parse(texts(await call('whoami'))[0]);
-  assert.equal(info.bridge.plugins[0].version, '0.2.0');
+  assert.equal(info.bridge.plugins[0].version, '0.3.0');
+  assert.ok(info.bridge.plugins[0].features.includes('svgRender'));
   assert.ok(info.bridge.plugins[0].features.includes('jobs'));
   assert.equal(info.libs.dir, libDir);
   assert.deepEqual(info.libs.names, ['demo_data', 'demo_lib', 'ns:key']);
@@ -630,10 +662,89 @@ test('upload_assets turns files into image fills and SVG layers', async () => {
   assert.equal(svg.x, frame.x + frame.width + 100);
 });
 
-test('renders fail at once while Figma is hidden, and never fall back to REST', async () => {
-  sendContext({ visible: false });
+/** Hide or show Figma for a fake plugin: the plugin hears it from its UI, the server from the context. */
+async function setVisible(p, visible) {
+  p.figma.rendering = visible;
+  p.figma.ui.onmessage({ type: 'visibility', visible });
+  p.ws.send(JSON.stringify({ type: 'context', fileName: 'Shop UI', pageName: 'Page 1', selection: [], visible }));
   await new Promise((r) => setTimeout(r, 100));
+}
+const pngSize = (buf) => ({ width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) });
+const near = (actual, expected) => assert.ok(Math.abs(actual - expected) <= 1, `${actual} is not within 1 of ${expected}`);
+
+test('while Figma is hidden, renders are drawn from SVG exports and never fall back to REST', async () => {
+  await setVisible(plugin, false);
   try {
+    requests.length = 0;
+    plugin.figma.svgExports.length = 0;
+    plugin.figma.sizeRequests.length = 0;
+
+    // The mock exports the node's bounding box as SVG; it is drawn at the screenshot's scale.
+    const box = entry.document.absoluteBoundingBox;
+    const shot = await call('get_screenshot', { fileKey: FILE_KEY, nodeId: '1:2', enableBase64Response: true });
+    assert.ok(!shot.isError, texts(shot).join('\n'));
+    const meta = JSON.parse(texts(shot)[0]);
+    assert.equal(meta.via, 'svg');
+    assert.ok(meta.scale > 2 && meta.scale < 2.4, `scale ${meta.scale}`);
+    near(meta.width, box.width * meta.scale);
+    near(meta.height, box.height * meta.scale);
+    assert.match(texts(shot)[1], /drawn from an SVG export because Figma is not rendering/);
+    const saved = readFileSync(meta.file);
+    assert.equal(saved.subarray(1, 4).toString(), 'PNG');
+    assert.deepEqual(pngSize(saved), { width: meta.width, height: meta.height });
+    const inline = shot.content.find((c) => c.type === 'image');
+    assert.equal(inline.mimeType, 'image/png');
+    assert.equal(plugin.figma.svgExports[0].svgOutlineText, true, 'text is exported as outlines, so no fonts are needed');
+    assert.ok(plugin.figma.sizeRequests.includes('abc123'), 'image sizes are asked for before a hidden SVG export');
+
+    const ctx = await call('get_design_context', { fileKey: FILE_KEY, nodeId: '1:2' });
+    assert.ok(!ctx.isError, texts(ctx).join('\n'));
+    assert.doesNotMatch(texts(ctx).join('\n'), /not rendered|unavailable/);
+    assert.ok(ctx.content.some((c) => c.type === 'image'));
+
+    // Agent code: a PNG export becomes a stand-in that the server returns as a PNG image.
+    const res = await call('use_figma', {
+      fileKey: FILE_KEY,
+      code: `const n = await figma.getNodeByIdAsync('1:2');
+return { visible: mcp.visible, shot: await mcp.exportAsync(n, { format: 'PNG', constraint: { type: 'SCALE', value: 0.5 } }) };`,
+      description: 'export while hidden',
+    });
+    assert.ok(!res.isError, texts(res).join('\n'));
+    const body = JSON.parse(texts(res)[0]);
+    assert.equal(body.visible, false);
+    assert.equal(body.shot.format, 'png');
+    assert.match(body.shot.note, /returned as image #1, drawn from an SVG export/);
+    const img = res.content.find((c) => c.type === 'image');
+    assert.deepEqual(pngSize(Buffer.from(img.data, 'base64')), { width: 160, height: 210 });
+
+    // download_assets: a JPG request comes back as PNG; PDF cannot be drawn and fails at once.
+    const assets = JSON.parse(texts(await call('download_assets', { fileKey: FILE_KEY, nodeId: '1:2', defaultFormat: 'jpg', defaultScale: 2 }))[0]);
+    assert.equal(assets.export.format, 'png');
+    assert.match(assets.export.file, /\.png$/);
+    assert.match(assets.export.note, /SVG export/);
+    assert.deepEqual(pngSize(readFileSync(assets.export.file)), { width: 640, height: 840 });
+    const pdf = await call('download_assets', { fileKey: FILE_KEY, nodeId: '1:2', defaultFormat: 'pdf' });
+    assert.equal(pdf.isError, true);
+    assert.match(texts(pdf)[0], /not rendering/);
+
+    assert.deepEqual(fileReads(), [], 'hidden renders must not spend REST quota');
+    const info = JSON.parse(texts(await call('whoami'))[0]);
+    assert.equal(info.bridge.plugins[0].visible, false);
+  } finally {
+    await setVisible(plugin, true);
+  }
+  const shot = await call('get_screenshot', { fileKey: FILE_KEY, nodeId: '1:2' });
+  assert.ok(!shot.isError, texts(shot).join('\n'));
+  assert.equal(JSON.parse(texts(shot)[0]).via, undefined, 'visible again: a normal PNG export');
+});
+
+test('with a plugin build that cannot export SVG while hidden, renders fail at once without REST', async () => {
+  plugin.ws.close();
+  await once(plugin.ws, 'close');
+  await new Promise((r) => setTimeout(r, 100));
+  const old = await startFakePlugin(BRIDGE_PORT, (code) => code.replace(", 'svgRender'", ''));
+  try {
+    await setVisible(old, false);
     requests.length = 0;
     const started = Date.now();
     const shot = await call('get_screenshot', { fileKey: FILE_KEY, nodeId: '1:2' });
@@ -646,15 +757,12 @@ test('renders fail at once while Figma is hidden, and never fall back to REST', 
     assert.match(texts(ctx)[1], /SVG assets were not rendered: Figma is hidden/);
     assert.match(texts(ctx).at(-1), /Screenshot unavailable: Figma is hidden/);
     assert.deepEqual(fileReads(), [], 'hidden renders must not spend REST quota');
-
-    const info = JSON.parse(texts(await call('whoami'))[0]);
-    assert.equal(info.bridge.plugins[0].visible, false);
   } finally {
-    sendContext({ visible: true });
+    old.ws.close();
+    await once(old.ws, 'close');
     await new Promise((r) => setTimeout(r, 100));
+    plugin = await startFakePlugin();
   }
-  const shot = await call('get_screenshot', { fileKey: FILE_KEY, nodeId: '1:2' });
-  assert.ok(!shot.isError, texts(shot).join('\n'));
 });
 
 test('search_design_system finds components, styles and plugin variables', async () => {
@@ -776,7 +884,7 @@ test('a current instance works through a host from an older build', async () => 
   try {
     const before = JSON.parse(texts(await callPeer('whoami'))[0]);
     assert.equal(before.bridge.mode, 'relay');
-    assert.equal(before.bridge.plugins[0].version, '0.2.0', 'whoami asks the plugin itself behind an old host');
+    assert.equal(before.bridge.plugins[0].version, '0.3.0', 'whoami asks the plugin itself behind an old host');
 
     // Libraries, job IDs and get_job work by wrapping requests in mcp.call().
     const res = await callPeer('use_figma', { fileKey: FILE_KEY, code: 'return mcp.libs.demo_data.color', description: 'legacy libs', libs: ['demo_data'] });

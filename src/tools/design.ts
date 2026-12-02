@@ -5,6 +5,7 @@ import { nodeToXml, pagesToXml } from '../codegen/metadata.js';
 import { collectImageFills, collectSvgNodes, collectVariableIds, isVisible } from '../codegen/nodes.js';
 import { describeEffect, describePaint, visiblePaints } from '../codegen/paint.js';
 import { generateReact, renderModule, type VariableInfo } from '../codegen/react.js';
+import { SVG_RENDER_NOTE } from '../figma/raster.js';
 import { RenderUnavailableError } from '../figma/reader.js';
 import type { ComponentMeta, FigmaNode, StyleMeta } from '../figma/types.js';
 import { errorMessage, mapLimit, num } from '../util.js';
@@ -362,6 +363,8 @@ export function registerDesignTools(server: McpServer, deps: ToolDeps) {
       const content: CallToolResult['content'] = [json({ ...meta, format: 'png' })];
       if (shot.url) {
         content.push(text(`Download the screenshot (the URL expires):\n${curlHint(shot.url, `figma-${t.nodeId!.replace(/[^\w]/g, '-')}.png`)}`));
+      } else if (shot.via === 'svg') {
+        content.push(text(`Saved to ${shot.file}, ${SVG_RENDER_NOTE}.`));
       } else {
         content.push(text(`Rendered by the Figma plugin and saved to ${shot.file}`));
       }
@@ -490,7 +493,14 @@ export function registerDesignTools(server: McpServer, deps: ToolDeps) {
       return {
         content: [
           json({
-            export: { nodeId, nodeName: root.name, format, scale: format === 'svg' || format === 'pdf' ? undefined : scale, ...location(exported) },
+            export: {
+              nodeId,
+              nodeName: root.name,
+              format: exported.format,
+              scale: format === 'svg' || format === 'pdf' ? undefined : scale,
+              ...location(exported),
+              ...(exported.via === 'svg' ? { note: `PNG ${SVG_RENDER_NOTE}` } : {}),
+            },
             rawImages,
             svgAssets: svgNodes.map((n) => ({ nodeId: n.id, nodeName: n.name, ...location(svgs[n.id]), format: 'svg' })),
             source,

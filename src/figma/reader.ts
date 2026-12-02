@@ -1,7 +1,8 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { PluginBridge } from '../bridge/server.js';
+import { pluginHas, type PluginBridge } from '../bridge/server.js';
 import { errorMessage, sniffFormat } from '../util.js';
+import { isSvgRender, rasterizeSvgRender, type SvgRender } from './raster.js';
 import { FigmaApiError, type FigmaRestClient } from './rest.js';
 import type { ComponentMeta, FigmaNode, StyleMeta } from './types.js';
 
@@ -30,6 +31,8 @@ export interface Rendered {
   url?: string;
   file?: string;
   data?: Buffer;
+  /** "svg" when the image was drawn from an SVG export because Figma was not rendering. */
+  via?: 'svg';
 }
 
 export interface Screenshot extends Rendered {
@@ -161,7 +164,17 @@ export class DesignReader {
     return undefined;
   }
 
+  /**
+   * Whether the plugin in this file keeps rendering while Figma is hidden, by exporting SVG for the
+   * server to draw. Older plugin builds hang instead, so renders are refused while hidden.
+   */
+  private svgRenders(fileKey: string): boolean {
+    const p = this.bridge?.find(fileKey);
+    return Boolean(p && pluginHas(p, 'svgRender'));
+  }
+
   private assertCanRender(fileKey: string) {
+    if (this.svgRenders(fileKey)) return;
     const blocker = this.renderBlocker(fileKey);
     if (blocker) throw new RenderUnavailableError(blocker);
   }
@@ -264,23 +277,36 @@ export class DesignReader {
       fileKey,
       async () => {
         this.assertCanRender(fileKey);
-        const res = await this.plugin<{ png: PluginBytes; width: number; height: number; scale: number } | null>(
+        const res = await this.plugin<{ png: PluginBytes | SvgRender; width: number; height: number; scale: number } | null>(
           fileKey,
           PLUGIN_SCREENSHOT(nodeId, maxDimension, contentsOnly),
           RENDER_TIMEOUT_MS,
         );
         if (!res) throw new NodeNotFoundError(fileKey, nodeId);
-        const data = bytes(res.png);
+        let width = Math.round(res.width * res.scale);
+        let height = Math.round(res.height * res.scale);
+        let data: Buffer | null;
+        let via: 'svg' | undefined;
+        if (isSvgRender(res.png)) {
+          // Figma was not rendering: the plugin exported SVG, drawn here at the same scale.
+          const drawn = rasterizeSvgRender(res.png);
+          ({ width, height } = drawn);
+          data = drawn.png;
+          via = 'svg';
+        } else {
+          data = bytes(res.png);
+        }
         if (!data) throw new Error('The plugin returned no image data.');
         return {
           data,
           file: await this.save(fileKey, `screenshot-${nodeId}`, 'png', data),
-          width: Math.round(res.width * res.scale),
-          height: Math.round(res.height * res.scale),
+          width,
+          height,
           original_width: Math.round(res.width),
           original_height: Math.round(res.height),
           scale: Number(res.scale.toFixed(4)),
           source: 'plugin' as const,
+          ...(via ? { via } : {}),
         };
       },
       async () => {
@@ -305,20 +331,29 @@ export class DesignReader {
     );
   }
 
-  /** Export one node in a given format (png, jpg, svg, pdf). */
-  async exportNode(fileKey: string, nodeId: string, format: 'png' | 'jpg' | 'svg' | 'pdf', scale: number): Promise<Rendered> {
+  /**
+   * Export one node in a given format (png, jpg, svg, pdf). A PNG/JPG made while Figma was not
+   * rendering is drawn from an SVG export and saved as PNG (`via: "svg"`).
+   */
+  async exportNode(fileKey: string, nodeId: string, format: 'png' | 'jpg' | 'svg' | 'pdf', scale: number): Promise<Rendered & { format: string }> {
     const vector = format === 'svg' || format === 'pdf';
-    return this.either<Rendered>(
+    return this.either<Rendered & { format: string }>(
       fileKey,
       async () => {
         this.assertCanRender(fileKey);
-        const data = bytes(await this.plugin<PluginBytes>(fileKey, PLUGIN_EXPORT(nodeId, format.toUpperCase(), scale), RENDER_TIMEOUT_MS));
+        const raw = await this.plugin<PluginBytes | SvgRender>(fileKey, PLUGIN_EXPORT(nodeId, format.toUpperCase(), scale), RENDER_TIMEOUT_MS);
+        const name = `export-${nodeId}${vector ? '' : `@${scale}x`}`;
+        if (isSvgRender(raw)) {
+          const { png } = rasterizeSvgRender(raw);
+          return { data: png, file: await this.save(fileKey, name, 'png', png), format: 'png', via: 'svg' as const };
+        }
+        const data = bytes(raw);
         if (!data) throw new NodeNotFoundError(fileKey, nodeId);
-        return { data, file: await this.save(fileKey, `export-${nodeId}${vector ? '' : `@${scale}x`}`, format, data) };
+        return { data, file: await this.save(fileKey, name, format, data), format };
       },
       async () => {
         const images = await this.rest.getImages(fileKey, [nodeId], { format, scale: vector ? undefined : scale });
-        return { url: images[nodeId] ?? undefined };
+        return { url: images[nodeId] ?? undefined, format };
       },
     );
   }

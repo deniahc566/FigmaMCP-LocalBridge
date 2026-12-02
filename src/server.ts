@@ -33,7 +33,7 @@ WRITE (companion plugin, needs the "Figma MCP Bridge" plugin running in the file
 - ${n('use_figma')}: run Plugin API JavaScript in the open file to create or edit anything. Calls run one at a time in order. Pass \`libs\` to load helper libraries from the library folder (see ${n('whoami')}).
 - ${n('get_job')}: a ${n('use_figma')} call that timed out keeps running in Figma; read its result here before re-running anything.
 - ${n('upload_assets')}: put PNG, JPEG, GIF or SVG files from this computer into the file (as a layer's fill or new layers).
-Renders (screenshots, exports) need the Figma window visible; when it is hidden they fail at once with a hint instead of waiting.
+Renders (screenshots, exports) work even while Figma is hidden, minimized or covered, or the file is in a background tab: the plugin then exports SVG and the server draws it to PNG (noted as "drawn from an SVG export"; background blur and some blend modes may differ). Plugin builds older than 0.3.0 fail at once with a hint instead.
 
 URLS: for https://figma.com/design/:fileKey/:fileName?node-id=1-2 use fileKey=:fileKey and nodeId=1:2.
 For branch URLs (/design/:fileKey/branch/:branchKey/...) use the branchKey as fileKey. FigJam boards use /board/.
