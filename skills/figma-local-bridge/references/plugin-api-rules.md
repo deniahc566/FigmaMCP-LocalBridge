@@ -188,7 +188,7 @@ Rules for code that runs through the Local Bridge. **[bridge]** marks behaviour 
     rect.fills = [{ type: 'IMAGE', imageHash: HASH, scaleMode: 'FILL' }];
     ```
     `figma.createImage` accepts PNG, JPEG and GIF up to 4096 px per side. Reuse hashes already in the file (`getImageByHash(hash).getBytesAsync()` reads their bytes, even while renders are paused).
-53. **Inline visual check:** `return await mcp.exportAsync(frame, { format: 'PNG', constraint: { type: 'SCALE', value: 1 } })` returns the image (max 5 per call) and fails fast while Figma is hidden **[bridge]**.
+53. **Inline visual check:** `return await mcp.exportAsync(frame, { format: 'PNG', constraint: { type: 'SCALE', value: 1 } })` returns the image (max 5 per call), drawn from an SVG export while Figma is hidden (background blur and some blend modes may differ) **[bridge]**.
 54. **Undo [bridge]:** each call ends with `figma.commitUndo()`, also when it fails, so one Ctrl+Z reverts one call. Call `figma.commitUndo()` mid-script for finer steps.
 55. **Storage:**
     - Helper code and reference data: library files loaded with `libs` **[bridge]**.
@@ -212,7 +212,8 @@ Rules for code that runs through the Local Bridge. **[bridge]** marks behaviour 
 | sync API throws / `Setting figma.currentPage is not supported` | dynamic page loading | rules 9–10 |
 | SyntaxError in a big script | unbalanced template literals | smaller scripts; move helpers into a library file |
 | `Code timed out … still running … as job <id>` **[bridge]** | slow code or long queue | `get_job` with `waitMs`; don't re-run |
-| `Figma is hidden, minimized or covered…` / `export … is stuck` **[bridge]** | Figma not rendering | user brings Figma to the front / re-runs the plugin |
+| `Figma is hidden, minimized or covered…` / `export … is stuck` **[bridge]** | Figma not rendering and the plugin is older than 0.3.0 (or a PDF export) | user re-runs the plugin / brings Figma to the front |
+| `The SVG export did not finish within 20s while Figma is not rendering` **[bridge]** | even the SVG export is blocked | user brings Figma to the front |
 | `… is an older build without …` **[bridge]** | old plugin still open in Figma | user closes and re-runs the plugin |
 | `No helper library matches "…"` **[bridge]** | wrong library name | check `whoami` → `libs.names` |
 
@@ -223,7 +224,7 @@ Rules for code that runs through the Local Bridge. **[bridge]** marks behaviour 
 | `code` per call | 50,000 characters (libraries excluded; up to 32 MB of libraries per call) |
 | Result | cut at 100,000 characters; max 5 inline images; JSON depth 12; arrays 5,000 items |
 | `use_figma` timeout | 60 s default, 300 s max; queue waiting counts toward it |
-| Plugin reads / renders | 90 s / 25 s; renders refused at once while Figma is hidden or an export is stuck > 20 s |
+| Plugin reads / renders | 90 s / 25 s; while Figma is hidden or an export is stuck > 20 s, renders are drawn from SVG exports (20 s limit); older plugins refuse them at once |
 | Jobs kept | last 40 (results of the last 10), until the plugin is closed |
 | `upload_assets` | 60 files per call, 20 MB each, bitmaps ≤ 4096 px per side |
 | `get_design_context` | > 2,500 layers returns metadata unless `forceCode` |

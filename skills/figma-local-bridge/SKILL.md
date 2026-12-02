@@ -87,8 +87,8 @@ Details and the definition of "done" per deliverable: [process-and-principles.md
 
 1. `figma_local_whoami`. Check, for the target file:
    - `bridge.plugins[]` has the file (match `fileKey`). If not: ask the user to run Plugins > Development > Figma MCP Bridge in that file.
-   - `version` is `0.2.0` or later. If missing or older: ask the user to close and re-run the plugin (jobs, uploads and `libs` need it).
-   - `visible` is `true` before any screenshot or export. If `false`: ask the user to put Figma side by side with this app (not behind it, not minimized). Data reads and writes still work while hidden; renders do not.
+   - `version` is `0.3.0` or later. If missing or older: ask the user to close and re-run the plugin (jobs, uploads and `libs` need 0.2.0; renders while Figma is hidden need 0.3.0).
+   - `visible`: whether Figma is on screen. With plugin 0.3.0+ renders work either way (while hidden they are drawn from SVG exports, see Images out). With an older plugin and `visible: false`, ask the user to put Figma side by side with this app before screenshots.
    - `libs.names`: the helper libraries you can load with `libs`.
 2. Take `fileKey` and `nodeId` from the URL (`node-id=12-34` → `12:34`). Never guess a node ID.
 
@@ -97,7 +97,7 @@ Details and the definition of "done" per deliverable: [process-and-principles.md
 1. **Scope.** One line: what is delivered (one screen, one component, tokens, a fix) and the acceptance checks (frame size, states, tokens). Don't grow the scope.
 2. **Inspect, read-only.**
    - `figma_local_get_metadata` (no nodeId → pages; with nodeId → structure).
-   - `figma_local_get_screenshot` of a reference screen (Figma visible).
+   - `figma_local_get_screenshot` of a reference screen.
    - One read-only `use_figma` that inventories a representative screen: instances → main component and key, bound variables, text/effect styles, fonts, frame sizes, spacing.
    - Match what the file already does: naming, sizes, spacing, page layout.
 3. **Search the design system before drawing.** `figma_local_get_libraries`, then one `figma_local_search_design_system` call with one intent per query. Priority: local component → library component → create new. An empty local-variables list does not mean there are no tokens (library variables are not local).
@@ -138,8 +138,9 @@ const L = await new AF('figma', await figma.clientStorage.getAsync('app_lib'))(f
 
 **Images out / visual checks.**
 - `figma_local_get_screenshot` saves a PNG and returns its path (read the file to see it), or pass `enableBase64Response: true` to get it inline.
-- Inside `use_figma`, `return await mcp.exportAsync(node, { format: 'PNG', constraint: { type: 'SCALE', value: 1 } })` returns the image inline (max 5 per call). `mcp.exportAsync` fails at once with a hint while Figma is not rendering; plain `node.exportAsync` would hang.
-- Renders need Figma visible. When hidden, screenshots fail immediately ("Figma is hidden, minimized or covered…"): ask the user to bring Figma to the front, don't retry in a loop. If an export is reported stuck, ask the user to close and re-run the plugin.
+- Inside `use_figma`, `return await mcp.exportAsync(node, { format: 'PNG', constraint: { type: 'SCALE', value: 1 } })` returns the image inline (max 5 per call). Always use `mcp.exportAsync`: plain `node.exportAsync` hangs while Figma is not rendering.
+- **Figma hidden** (minimized, covered, or the file in a background tab): with plugin 0.3.0+ renders still work. The plugin exports SVG and the server draws it to PNG, so files in background tabs can be checked too. Such images say `via: "svg"` / "drawn from an SVG export": layout, text, colour and shadows are reliable, but background blur and some blend modes may differ, so check those with Figma in front. While hidden, `mcp.exportAsync` PNG/JPG returns a stand-in that only becomes an image when returned: check `mcp.visible` before passing an export to `figma.createImage`. PDF exports fail while hidden.
+- With an older plugin, or if an SVG export also times out, screenshots fail at once ("Figma is hidden, minimized or covered…"): ask the user to re-run the plugin or bring Figma to the front, don't retry in a loop. If an export is reported stuck, ask the user to close and re-run the plugin.
 - Take screenshots one at a time.
 
 **Return values.** Results over 100,000 characters are cut. Return compact data (`id`, `name`, `type`, counts), never whole property maps across a collection. Nodes serialize as `{id, name, type}`.
@@ -198,7 +199,7 @@ Run the checklists in [design/review-checklists.md](references/design/review-che
 - No default names (`Frame 12`, `Rectangle 3`), no containers with several children and no auto layout, no collapsed text (width < 4 or height > 2000).
 - No unbound solid fills/strokes where tokens exist; text uses text styles; fonts are the product font; no missing fonts.
 - Repeated elements are instances; nothing detached without a reason.
-- Screenshot (Figma visible): no clipped text, overlaps, placeholder copy or black `currentColor` icons; contrast ≥ 4.5:1 for text, 3:1 for large text and UI parts; tap targets ≥ 44 (iOS) / 48 (Android).
+- Screenshot (Figma in front if the screen uses background blur or blend modes): no clipped text, overlaps, placeholder copy or black `currentColor` icons; contrast ≥ 4.5:1 for text, 3:1 for large text and UI parts; tap targets ≥ 44 (iOS) / 48 (Android).
 - Probes and temporary nodes removed; `skipInvisibleInstanceChildren` restored; viewport shows the result (`figma.viewport.scrollAndZoomIntoView([wrapper])`).
 
 Fix only what failed, re-check only that, and stop. Budget: two change attempts and one check for bulk edits; if the same error happens twice, read the API typings once and change approach.

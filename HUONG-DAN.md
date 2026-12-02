@@ -96,7 +96,7 @@ flowchart TD
 - Ảnh chụp, export, SVG và ảnh fill do plugin render được lưu vào `FIGMA_ASSET_DIR` (mặc định `%TEMP%\figma-mcp-assets\<fileKey>\`). Khi đó tool trả **đường dẫn file cục bộ**; còn đường REST trả **URL tạm thời** của Figma.
 - Mỗi phản hồi có trường `source` (`plugin` hoặc `rest`) để bạn biết dữ liệu đến từ đâu.
 - Nếu cả hai đường đều lỗi, thông báo lỗi nêu cả hai nguyên nhân.
-- **Render khi Figma bị ẩn:** khi cửa sổ Figma bị thu nhỏ, bị che hoặc file ở tab nền, Figma ngừng render và mọi `exportAsync` bị treo. Plugin báo trạng thái hiển thị cho server. Khi Figma đang ẩn, hoặc khi một export đã treo quá 20 giây, ảnh chụp, export và SVG **báo lỗi ngay kèm hướng dẫn**, không chờ 25 giây và **không chuyển sang REST** (vì REST tốn quota, trong khi chỉ cần đưa Figma lên trước). `get_design_context` vẫn trả code, kèm ghi chú rằng ảnh và SVG chưa render được.
+- **Render khi Figma bị ẩn:** khi cửa sổ Figma bị thu nhỏ, bị che hoặc file ở tab nền, Figma ngừng render và export PNG/JPG bị treo. Export SVG không cần bộ render của Figma, nên khi Figma đang ẩn (hoặc một export đã treo quá 20 giây), plugin **xuất SVG thay cho PNG** (chữ được đổi thành đường nét) và server **vẽ SVG đó thành PNG** bằng [resvg](https://github.com/thx/resvg-js). Trước khi xuất, plugin hỏi Figma kích thước của mọi ảnh trong layer: Figma chưa giải mã những ảnh nó chưa từng vẽ, nên nếu không hỏi trước, ảnh sẽ bị xuất như hình vuông 1x1 (sai tỉ lệ, mất chỉnh độ sáng, độ bão hòa…). Nhờ vậy ảnh chụp, `download_assets`, `get_design_context` và `mcp.exportAsync` vẫn chạy trong cả ba trường hợp, và có thể kiểm tra nhiều file cùng lúc từ các tab nền. Ảnh vẽ theo cách này có `via: "svg"` kèm ghi chú: hiệu ứng mà SVG không diễn tả được (làm mờ nền, một số chế độ hòa trộn) có thể khác bản gốc, nên kiểm tra những chỗ đó khi Figma ở phía trước. Nếu export SVG vẫn không xong sau 20 giây thì báo lỗi kèm hướng dẫn. Export PDF không vẽ được theo cách này nên báo lỗi ngay khi Figma ẩn. Render lúc Figma ẩn **không chuyển sang REST** (vì REST tốn quota). Plugin bản cũ hơn 0.3.0 chưa làm được việc này: với các bản đó, render báo lỗi ngay khi Figma ẩn.
 - `FIGMA_REST_FALLBACK=off` tắt hẳn đường REST mỗi khi plugin đang mở trong file.
 
 ### 2.4. Nhiều phiên làm việc cùng lúc (host và relay)
@@ -360,7 +360,7 @@ Nguyên tắc nên theo:
 - **Luôn `return` ID của những gì đã tạo**, để các lệnh sau tìm lại được.
 - **Viết code idempotent:** kiểm tra node đã tồn tại (theo tên) trước khi tạo, vì một lệnh bị timeout vẫn có thể chạy xong trong plugin (xem mục 7).
 - **Lệnh bị timeout: gọi `get_job` trước,** đừng chạy lại ngay. Lỗi timeout có ghi mã job; `get_job` với `waitMs` sẽ chờ lệnh đó xong và trả kết quả.
-- **Export dùng `mcp.exportAsync(node, opts)`** thay cho `node.exportAsync(opts)`: giống hệt, nhưng báo lỗi ngay khi Figma đang không render thay vì treo.
+- **Export dùng `mcp.exportAsync(node, opts)`** thay cho `node.exportAsync(opts)`: giống hệt, nhưng vẫn chạy khi Figma đang không render (lúc đó `node.exportAsync` sẽ treo). Khi Figma ẩn, export PNG/JPG được thay bằng export SVG và server vẽ thành PNG khi giá trị được `return`. Bên trong Figma, giá trị đó là một vật thay thế (`{__mcpRender: 'svg', …}`), không phải byte ảnh, nên kiểm tra `mcp.visible` trước khi đưa kết quả export vào `figma.createImage`. Export SVG vẫn chạy bình thường; các định dạng khác báo lỗi ngay kèm hướng dẫn.
 - **Dùng API async:** `await figma.getNodeByIdAsync(id)`, `await figma.setCurrentPageAsync(page)`, `await page.loadAsync()`, `setTextStyleIdAsync`, `getMainComponentAsync`. API đồng bộ tương ứng sẽ báo lỗi do file dùng dynamic page loading.
 - **Nạp font trước khi đặt text:** `await figma.loadFontAsync({ family, style })`. Lưu ý style của Inter là `"Semi Bold"` (có dấu cách), không phải `"SemiBold"`.
 - **Trả về dữ liệu gọn:** kết quả trên 100.000 ký tự bị cắt.
@@ -489,7 +489,9 @@ Hai điểm dễ gây nhầm:
 | `No connected plugin is running in file <key>…` | Plugin đang mở ở file khác | Chạy plugin trong đúng file, hoặc kiểm tra lại `fileKey` |
 | `Several Figma files have the plugin open; pass fileKey…` | Nhiều file cùng mở plugin | Truyền `fileKey` (hoặc dán link file) |
 | `The plugin did not finish rendering within 25s…` | File ở tab nền hoặc Figma bị thu nhỏ | Đưa file lên phía trước rồi thử lại |
-| `Figma is hidden, minimized or covered by another window…` | Cửa sổ Figma không hiển thị nên Figma ngừng render | Để Figma hiển thị cạnh cửa sổ Claude rồi thử lại |
+| `Figma is hidden, minimized or covered by another window…` | Cửa sổ Figma không hiển thị nên Figma ngừng render, và plugin đang chạy bản cũ hơn 0.3.0 (hoặc đang export PDF) | Đóng rồi chạy lại plugin để nạp bản mới (ảnh sẽ được vẽ từ SVG), hoặc để Figma hiển thị cạnh cửa sổ Claude rồi thử lại |
+| `The SVG export did not finish within 20s while Figma is not rendering…` | Figma ẩn và cả export SVG cũng không xong | Để Figma hiển thị cạnh cửa sổ Claude rồi thử lại |
+| Ảnh có ghi chú `drawn from an SVG export…` | Figma đang ẩn nên ảnh được vẽ từ SVG | Không phải lỗi. Nếu cần kiểm tra làm mờ nền hoặc chế độ hòa trộn, đưa Figma lên trước rồi chụp lại |
 | `An export started Ns ago is stuck…` | Một export đã treo (thường do Figma từng bị ẩn) | Đưa Figma lên trước; nếu vẫn treo, đóng plugin và chạy lại |
 | `The plugin did not reply within Ns` / `Code timed out after Ns … job <id>` | Code chạy quá lâu, hoặc phải chờ lâu trong hàng đợi | Gọi `get_job` với mã job (có thể kèm `waitMs`) để lấy kết quả; **đừng chạy lại ngay**. Sau đó tăng `timeoutMs` (tối đa 300.000) hoặc chia nhỏ việc |
 | `… is an older build without …` | Plugin trong Figma vẫn là bản cũ | Đóng plugin và chạy lại (**Plugins → Development → Figma MCP Bridge**) |
@@ -570,6 +572,7 @@ src/
   config.ts           đọc biến môi trường
   libs.ts             thư mục thư viện hàm cho use_figma (libs)
   figma/reader.ts     đọc ưu tiên plugin (JSON_REST_V1, render), dự phòng REST
+  figma/raster.ts     vẽ export SVG thành PNG (resvg) cho render lúc Figma ẩn
   figma/rest.ts       REST client (thử lại khi 429/5xx, cache ngắn hạn)
   figma/variables.ts  giải biến: plugin → REST (Enterprise) → chưa giải
   bridge/server.ts    WebSocket bridge tới plugin, relay giữa các tiến trình

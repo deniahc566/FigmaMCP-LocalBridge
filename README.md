@@ -26,7 +26,7 @@ Figma's REST API is rate-limited per token, and on free plans and view/collab se
 - **Screenshots, exports, SVGs and image fills** are rendered by the plugin and saved under `FIGMA_ASSET_DIR`. Tools then return a local `file` path where the REST path returns a temporary `url`.
 - **`search_design_system`** indexes the file's components, styles and variables (including variables from enabled libraries) inside the plugin.
 - **Fallback:** if a plugin read fails for any reason other than "node not found", the tool falls back to REST, and if both fail the error names both causes. Every response reports its `source` (`plugin` or `rest`).
-- **Keep the file visible.** Figma desktop pauses rendering for a file in a background tab, a minimized window, or a window fully covered by another one; data reads still work. The plugin tells the server when Figma is hidden, so screenshots, exports and SVGs then fail at once with a hint instead of waiting, and do not fall back to REST (that would spend quota on something fixed by bringing Figma to the front). The same happens once an export has been stuck for 20 seconds. `get_design_context` still returns its code, noting what it could not render. Set `FIGMA_REST_FALLBACK=off` to never use REST while the plugin is open in the file.
+- **Renders while Figma is hidden.** Figma desktop stops rendering a file in a background tab, a minimized window, or a window fully covered by another one, and PNG/JPG exports then hang. SVG exports do not need Figma's renderer, so while Figma is hidden (or an export has been stuck for 20 seconds) the plugin exports SVG instead, with text as outlines, and the server draws it to PNG with [resvg](https://github.com/thx/resvg-js). Before exporting, the plugin asks Figma for the size of every image in the layer: Figma has not decoded images it has not drawn, and would otherwise export them as 1x1 squares (wrong proportions, adjustments such as exposure missing). Screenshots, `download_assets`, `get_design_context` and `mcp.exportAsync` keep working in all three cases, so several files can be checked at once from background tabs. Such images carry `via: "svg"` and a note: effects SVG cannot express (background blur, some blend modes) may look different, so check those with Figma in front. An SVG export that still does not finish within 20 seconds fails with a hint. PDF exports cannot be drawn this way and fail at once while hidden. Hidden renders never fall back to REST (that would spend quota). Plugin builds older than 0.3.0 cannot do this, so with them renders fail at once with a hint while Figma is hidden. Set `FIGMA_REST_FALLBACK=off` to never use REST while the plugin is open in the file.
 - **Still REST-only:** library usage (`get_libraries`) and dev resources (`get_code_connect_map`). When REST is unavailable, `get_libraries` returns what the plugin can see.
 
 ## Tools
@@ -59,7 +59,7 @@ Code shared by many `use_figma` calls (component builders, token maps) lives as 
 node scripts/export-client-storage.mjs --file <FILE_KEY> [--dry-run] [--match "app_*"] [--force]
 ```
 
-Agent code also gets `mcp.exportAsync(node, opts)`, which behaves like `node.exportAsync(opts)` but fails at once while Figma is not rendering.
+Agent code also gets `mcp.exportAsync(node, opts)`, which behaves like `node.exportAsync(opts)` but keeps working while Figma is not rendering, when `node.exportAsync` would hang: a PNG/JPG export then becomes an SVG export that the server draws to PNG when the value is returned. Inside Figma that value is a stand-in (`{__mcpRender: 'svg', …}`), not image bytes, so check `mcp.visible` before passing an export to `figma.createImage`. SVG exports still run; other formats fail at once with a hint.
 
 ### Differences from the official server
 
@@ -92,7 +92,7 @@ npm install
 npm run build
 ```
 
-Requires Node.js 20 or newer.
+Requires Node.js 20 or newer. `npm install` also fetches a prebuilt binary of resvg for your platform (used to draw renders while Figma is hidden); if it fails to load, only those renders are affected.
 
 ### 2. Create a personal access token
 
@@ -166,7 +166,7 @@ When all five ports are taken, a new instance joins one of the listening instanc
 | `FIGMA_BRIDGE_SECRET_FILE` | `~/.figma-mcp/bridge-secret` | Shared secret that relaying instances present. It is created on first use. Every instance must use the same file. |
 | `FIGMA_BRIDGE_TIMEOUT_MS` | `60000` | Default timeout for `use_figma`. |
 | `FIGMA_LIB_DIR` | `~/.figma-mcp/libs` | Folder of helper libraries for `use_figma`'s `libs`. |
-| `FIGMA_REST_FALLBACK` | `auto` | `auto`: fall back to REST when the plugin cannot serve a read, except renders while Figma is hidden or stuck. `off`: never use REST while the plugin is open in the file. |
+| `FIGMA_REST_FALLBACK` | `auto` | `auto`: fall back to REST when the plugin cannot serve a read, except renders while Figma is hidden or stuck (those are drawn from SVG exports, see above). `off`: never use REST while the plugin is open in the file. |
 | `FIGMA_API_BASE` | `https://api.figma.com` | REST base URL (the tests point it at a mock). |
 
 ## Security
@@ -189,7 +189,8 @@ npm test
 The test suite builds the project and then runs:
 
 - `test/codegen.test.mjs`: URL parsing, layout/text/asset/variable code generation, and metadata XML against a fixture card design.
-- `test/e2e.test.mjs`: starts the real server over stdio against a mock Figma REST API, and runs the real `plugin/code.js` against a mocked `figma` global, relayed over the bridge WebSocket the same way `plugin/ui.html` does. It checks that reads make no REST file calls while the plugin is open, and that they fall back to REST when the plugin can't read. A second instance on the same port checks the relay: calls through it reach the plugin, a peer without the secret is refused, and the relay takes over the port when the first instance shuts down.
+- `test/e2e.test.mjs`: starts the real server over stdio against a mock Figma REST API, and runs the real `plugin/code.js` against a mocked `figma` global, relayed over the bridge WebSocket the same way `plugin/ui.html` does. It checks that reads make no REST file calls while the plugin is open, that they fall back to REST when the plugin can't read, and that renders while Figma is hidden are drawn from SVG exports (and still fail at once with a plugin build that cannot). A second instance on the same port checks the relay: calls through it reach the plugin, a peer without the secret is refused, and the relay takes over the port when the first instance shuts down.
+- `test/raster.test.mjs`: drawing SVG exports to PNG (export constraints, images Figma exported without a size, plugin stand-ins).
 - `test/naming.test.mjs`: the tool-name prefix (default, empty, custom, invalid) and the prefixed names inside descriptions and instructions.
 
 Source layout:
@@ -200,6 +201,7 @@ src/
   server.ts           McpServer + instructions
   config.ts           environment configuration
   figma/reader.ts     plugin-first reads (JSON_REST_V1 export, renders) with REST fallback
+  figma/raster.ts     draws SVG exports to PNG (resvg) for renders while Figma is hidden
   figma/rest.ts       REST client (retries on 429/5xx, short-lived caches)
   figma/variables.ts  variable resolution: plugin → REST (Enterprise) → unresolved
   bridge/server.ts    WebSocket bridge to the plugin, and the relay between instances

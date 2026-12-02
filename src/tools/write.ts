@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { PluginInfo } from '../bridge/server.js';
+import { isSvgRender, rasterizeSvgRender, SVG_RENDER_NOTE } from '../figma/raster.js';
 import { errorMessage } from '../util.js';
 import { fail, guarded, image, sniffFormat, target, text, toolName, type ToolDeps } from './common.js';
 
@@ -10,11 +11,22 @@ const MAX_IMAGES = 5;
 
 /**
  * Pull exported bytes (e.g. `return await node.exportAsync()`) out of the result so PNG/JPEG come
- * back as viewable images and SVG as text, instead of a wall of base64.
+ * back as viewable images and SVG as text, instead of a wall of base64. PNG/JPG exports made while
+ * Figma was not rendering arrive as SVG stand-ins and are drawn to PNG here.
  */
 function extractImages(value: unknown, images: { data: string; mimeType: string }[]): unknown {
   if (Array.isArray(value)) return value.map((v) => extractImages(v, images));
   if (!value || typeof value !== 'object') return value;
+  if (isSvgRender(value)) {
+    if (images.length >= MAX_IMAGES) return { format: 'png', note: `not returned: at most ${MAX_IMAGES} images per call` };
+    try {
+      const { png, width, height } = rasterizeSvgRender(value);
+      images.push({ data: png.toString('base64'), mimeType: 'image/png' });
+      return { __type: 'Uint8Array', byteLength: png.byteLength, format: 'png', width, height, note: `returned as image #${images.length}, ${SVG_RENDER_NOTE}` };
+    } catch (err) {
+      return { format: 'png', error: errorMessage(err) };
+    }
+  }
   const v = value as Record<string, unknown>;
   if (v.__type === 'Uint8Array' && typeof v.base64 === 'string') {
     const bytes = Buffer.from(v.base64, 'base64');
@@ -69,7 +81,7 @@ export function registerWriteTools(server: McpServer, deps: ToolDeps) {
         'Calls run one at a time, in the order they arrive, and each is one undo step. If a call times out its code keeps running in Figma: read the result with ' +
           `${getJob} instead of running it again. Write code so that re-running it is safe (skip nodes that already exist by name).`,
         '`libs` loads helper libraries from the library folder (listed by whoami): `await figma.clientStorage.getAsync(name)` returns them, as it did when they lived in clientStorage, and so does `mcp.libs[name]`. A library is a .js/.txt file (a string, e.g. a function body to run with the AsyncFunction constructor) or a .json file (a value). Edit library files directly instead of storing code in clientStorage.',
-        '`mcp.exportAsync(node, opts)` works like node.exportAsync but fails at once, with a hint, while Figma is not rendering (window hidden); prefer it for exports.',
+        '`mcp.exportAsync(node, opts)` works like node.exportAsync but keeps working while Figma is not rendering (window hidden, minimized or covered, or the file in a background tab), when node.exportAsync would hang: PNG/JPG exports are then drawn from an SVG export and still come back as images when returned (inside Figma the value is a stand-in, not bytes, so check `mcp.visible` before passing it to figma.createImage); SVG exports still run; other formats fail at once with a hint. Prefer it for exports.',
         'GOTCHAS: the plugin uses dynamic page loading, so use async APIs: `await figma.getNodeByIdAsync(id)`, `await figma.setCurrentPageAsync(page)`, `await page.loadAsync()` before reading another page. Call `await figma.loadFontAsync({family, style})` before setting text; the Inter style is "Semi Bold", not "SemiBold". Append new nodes to a parent and position them, and return the IDs of what you created.',
       ].join(' '),
       inputSchema: {
