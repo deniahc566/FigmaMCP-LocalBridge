@@ -31,6 +31,7 @@ export type ToolBase =
   | 'search_design_system'
   | 'get_libraries'
   | 'use_figma'
+  | 'use_figma_batch'
   | 'get_job'
   | 'upload_assets'
   | 'whoami';

@@ -1,6 +1,6 @@
 ---
 name: figma-local-bridge
-description: UI/UX design guideline plus build workflow for Figma through the figma_local_* tools (the self-hosted Figma MCP Local Bridge). Use whenever you design, redesign or review screens, flows, components or a design system in Figma; write UI copy for (Vietnamese) mobile apps; build or edit anything with figma_local_use_figma; upload images; read designs for code; or check a design visually. Covers the designer's process and principles, layout, typography, colour, components, patterns for finance and insurance flows, UX writing, accessibility, motion, design systems, handoff, review checklists, and the bridge's contract (queue, jobs, helper libraries, uploads, render visibility) with the Plugin API rules that cause most failures.
+description: UI/UX design guideline plus build workflow for Figma through the figma_local_* tools (the self-hosted Figma MCP Local Bridge). Use whenever you design, redesign or review screens, flows, components or a design system in Figma; write UI copy for (Vietnamese) mobile apps; build or edit anything with figma_local_use_figma; upload images; read designs for code; or check a design visually. Covers the designer's process and principles, layout, typography, colour, components, patterns for finance and insurance flows, UX writing, accessibility, motion, design systems, handoff, review checklists, and the bridge's contract (queue, jobs, batches across files, helper libraries, uploads, render visibility) with the Plugin API rules that cause most failures.
 ---
 
 # UI/UX design in Figma through the Local Bridge
@@ -117,6 +117,13 @@ When the user's expected layers are missing, they are usually the user's own del
 
 **Every call is a job.** The result ends with `Ran in "<file>", page "<page>" as job <id>.`
 
+**Several files at once: `figma_local_use_figma_batch`.** Tool calls that change files run one after another, so separate `use_figma` calls for different files never overlap. To change several files in one round, send one batch: `jobs: [{ fileKey, code, description, libs?, timeoutMs? }]`, up to 20.
+- Jobs for different files run at the same time; jobs for the same file run in the order given, each after the previous one has replied. Each job is one undo step and one job ID.
+- A failed job does not stop the others, not even later jobs for the same file. A job that depends on an earlier one must check for what it needs (by name or plugin-data tag), or both go in one job.
+- Read the JSON summary first (`ok`, `failed`, per job `ok`, `jobId`, `ms`, `fileName`, `error`), then each job's block (`Job N of M: <description>`). At most 5 images per batch.
+- `wait: false` returns the job IDs at once; then `figma_local_get_job` with each job's `fileKey`, `jobId` and `waitMs`. Use it for long jobs instead of one long blocking call. Never re-send jobs that are still `queued` or `running`.
+- A batch is one round of independent jobs. When each step needs the previous step's IDs, make one call per step; to do that in several files at once, give each file its own subagent.
+
 **Timeouts do not stop code.** When a call times out, its code keeps running in Figma. The error says `... still running in the plugin as job <id>`.
 - Call `figma_local_get_job` with that `jobId` and `waitMs` (e.g. 60000) to get the result. Do **not** re-run the same code: it would apply the changes twice.
 - The queue moves on after a timeout, so wait for the timed-out job before sending more writes.
@@ -219,7 +226,7 @@ Fix only what failed, re-check only that, and stop. Budget: two change attempts 
 
 ## B6. Differences from Figma's hosted tool
 
-Do not copy these from Figma's official skills: `figma.createAutoLayout()`, `node.query()`, `node.set()`, `node.placeholder`, `node.screenshot()` (not in the public Plugin API), automatic rollback, page reset per call, parallel per-page fan-out of writes. The bridge has instead: local desktop fonts, `console.log` capture, single-expression returns, inline image returns, `figma.teamLibrary`, `libs`, `get_job`, `upload_assets`, one undo step per call.
+Do not copy these from Figma's official skills: `figma.createAutoLayout()`, `node.query()`, `node.set()`, `node.placeholder`, `node.screenshot()` (not in the public Plugin API), automatic rollback, page reset per call, parallel per-page fan-out of writes (writes to one file always run one at a time; only `use_figma_batch` jobs for different files run in parallel). The bridge has instead: local desktop fonts, `console.log` capture, single-expression returns, inline image returns, `figma.teamLibrary`, `libs`, `get_job`, `use_figma_batch`, `upload_assets`, one undo step per call.
 
 Not available here: `create_new_file`, `generate_figma_design`, `generate_diagram`, `generate_image`, `generate_vector_illustration`, `get_comments`, Code Connect publishing. Tell the user when a request needs one of them.
 

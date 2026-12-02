@@ -7,7 +7,7 @@ A self-hosted MCP server for Figma with the same tools and parameters as the **o
 Each tool name carries a `figma_local_` prefix (`figma_local_get_design_context`, `figma_local_use_figma`, …). That way it can run next to the official Figma MCP or other Figma servers without two tools sharing a name. Prompts and skills written for the official tools still apply: the agent calls the prefixed version. To use the official names unprefixed, set `FIGMA_TOOL_PREFIX` to an empty string.
 
 - **Reads** go through the companion plugin first. When the "Figma MCP Bridge" plugin is open in the requested file, read tools get their data from the Plugin API and use none of your REST API quota. Otherwise they use the [Figma REST API](https://www.figma.com/developers/api) with a personal access token, and Figma desktop doesn't need to be open.
-- **Writes** (`use_figma`) always go through the plugin. It runs Plugin API JavaScript in the open file and talks to the server over a local WebSocket.
+- **Writes** (`use_figma`) always go through the plugin. It runs Plugin API JavaScript in the open file and talks to the server over a local WebSocket. `use_figma_batch` sends many jobs in one call and runs the jobs for different files at the same time.
 
 ```
 MCP client (Claude Code, Claude Desktop, Cursor…)
@@ -45,7 +45,8 @@ Names below are shown without the `figma_local_` prefix.
 | `search_design_system` | plugin → REST | Searches components, styles and variables in the file, plus your team's libraries when `FIGMA_TEAM_ID` is set. |
 | `get_libraries` | REST (partial via plugin) | Libraries the file uses, what the file itself publishes, and (with `FIGMA_TEAM_ID`) team libraries you can add, paginated. |
 | `use_figma` | plugin | Runs JavaScript with the `figma` global. Single expressions return their value, `console.log` output is captured, nodes come back as `{id, name, type}`, and `exportAsync()` bytes come back as images. Calls run one at a time in arrival order, each as one undo step and one job. `libs` loads helper libraries from files (see below). |
-| `get_job` | plugin | Status and result of a `use_figma` call by job ID, including calls that timed out (their code keeps running in Figma) or lost their connection. Without `jobId` it lists recent jobs; `waitMs` waits for a job to finish. |
+| `use_figma_batch` | plugin | Up to 20 `use_figma` jobs in one call, each with its own `fileKey`, `code`, `description` and optional `libs` and `timeoutMs`. Jobs for different files run at the same time; jobs for the same file run one after another in the order given. A failing job does not stop the others. Returns a summary (ok, job ID, time taken, file name, error per job) and then each job's result. `wait: false` returns the job IDs at once; collect the results with `get_job` (see below). |
+| `get_job` | plugin | Status and result of a `use_figma` or `use_figma_batch` job by job ID, including calls that timed out (their code keeps running in Figma) or lost their connection. Without `jobId` it lists recent jobs; `waitMs` waits for a job to finish. |
 | `upload_assets` | plugin | Puts PNG, JPEG, GIF and SVG files from this computer into the file: as a layer's image fill (`nodeId`) or as new layers placed right of existing content. SVGs become editable vectors. Returns `imageHash` for reuse. |
 | `whoami` | REST + plugin | The authenticated user, the auth method, the tool prefix, the bridge mode, which files have the plugin open (page, selection, plugin version, whether Figma is visible, what it is running), and the helper libraries available. |
 
@@ -60,6 +61,27 @@ node scripts/export-client-storage.mjs --file <FILE_KEY> [--dry-run] [--match "a
 ```
 
 Agent code also gets `mcp.exportAsync(node, opts)`, which behaves like `node.exportAsync(opts)` but keeps working while Figma is not rendering, when `node.exportAsync` would hang: a PNG/JPG export then becomes an SVG export that the server draws to PNG when the value is returned. Inside Figma that value is a stand-in (`{__mcpRender: 'svg', …}`), not image bytes, so check `mcp.visible` before passing an export to `figma.createImage`. SVG exports still run; other formats fail at once with a hint.
+
+### Several files at once (`use_figma_batch`)
+
+MCP clients such as Claude Code run tool calls that change files one after another, so two `use_figma` calls for different files never overlap, even when the agent sends them together. `use_figma_batch` takes a list of jobs instead:
+
+```json
+{
+  "jobs": [
+    { "fileKey": "<FILE_A>", "code": "…", "description": "Build the sign-in screen" },
+    { "fileKey": "<FILE_B>", "code": "…", "description": "Rename the colour tokens", "libs": ["app_lib"] },
+    { "fileKey": "<FILE_A>", "code": "…", "description": "Add the error state" }
+  ]
+}
+```
+
+- Jobs for different files (plugin connections) run at the same time. Jobs for the same file run in the order given: each is sent when the one before it has replied, so its `timeoutMs` counts only its own run. Every job is its own undo step.
+- A failing job does not stop the others, not even later jobs for the same file. When a job needs what an earlier one made, have it check for that, or put both in one job.
+- Jobs whose file has no plugin open, or whose `libs` cannot be loaded, fail before anything runs.
+- The result starts with a JSON summary (`ok`, `failed`, `files`, `ms`, and per job `index`, `ok`, `jobId`, `ms`, `fileKey`, `fileName`, `description`, `error`), followed by each job's result or error as `use_figma` would return it. Exported PNG/JPEG come back as images, at most 5 per call across all jobs. Each job's result is cut at 100,000 characters divided by the number of jobs (at least 10,000).
+- `wait: false` returns the job IDs at once while the jobs keep running. `get_job` with a job's `fileKey` and `jobId` returns its result (`waitMs` waits for it). The server keeps the results of its last 50 batch jobs itself, so this also works where the plugin keeps fewer results (its last 10) or knows the job under another ID (behind a relay host from an older build). A job still waiting behind earlier jobs of its batch shows as `queued`, and `get_job` without `jobId` lists such jobs under `waitingInThisSession`.
+- A batch is one round of independent jobs. Work where each step needs the previous step's result before it can be written still takes one call per step; run one agent per file to do that for several files at once.
 
 ### Differences from the official server
 
@@ -189,7 +211,7 @@ npm test
 The test suite builds the project and then runs:
 
 - `test/codegen.test.mjs`: URL parsing, layout/text/asset/variable code generation, and metadata XML against a fixture card design.
-- `test/e2e.test.mjs`: starts the real server over stdio against a mock Figma REST API, and runs the real `plugin/code.js` against a mocked `figma` global, relayed over the bridge WebSocket the same way `plugin/ui.html` does. It checks that reads make no REST file calls while the plugin is open, that they fall back to REST when the plugin can't read, and that renders while Figma is hidden are drawn from SVG exports (and still fail at once with a plugin build that cannot). A second instance on the same port checks the relay: calls through it reach the plugin, a peer without the secret is refused, and the relay takes over the port when the first instance shuts down.
+- `test/e2e.test.mjs`: starts the real server over stdio against a mock Figma REST API, and runs the real `plugin/code.js` against a mocked `figma` global, relayed over the bridge WebSocket the same way `plugin/ui.html` does. It checks that reads make no REST file calls while the plugin is open, that they fall back to REST when the plugin can't read, and that renders while Figma is hidden are drawn from SVG exports (and still fail at once with a plugin build that cannot). Two fake plugins with different file keys check `use_figma_batch`: jobs for different files overlap in time, jobs for the same file keep their order, a failure does not stop the rest, `wait: false` results come back through `get_job`, and the image cap holds across a batch. A second instance on the same port checks the relay: calls through it reach the plugin, a peer without the secret is refused, and the relay takes over the port when the first instance shuts down.
 - `test/raster.test.mjs`: drawing SVG exports to PNG (export constraints, images Figma exported without a size, plugin stand-ins).
 - `test/naming.test.mjs`: the tool-name prefix (default, empty, custom, invalid) and the prefixed names inside descriptions and instructions.
 

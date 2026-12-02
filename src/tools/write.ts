@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { PluginInfo } from '../bridge/server.js';
 import { isSvgRender, rasterizeSvgRender, SVG_RENDER_NOTE } from '../figma/raster.js';
 import { errorMessage } from '../util.js';
+import { BatchJobs, batchJobSummary, registerBatchTool, waitFor, type BatchJob } from './batch.js';
 import { fail, guarded, image, sniffFormat, target, text, toolName, type ToolDeps } from './common.js';
 
 const MAX_RESULT_CHARS = 100_000;
@@ -41,16 +42,25 @@ function extractImages(value: unknown, images: { data: string; mimeType: string 
   return Object.fromEntries(Object.entries(v).map(([k, val]) => [k, extractImages(val, images)]));
 }
 
-/** The tool content for a value the plugin code returned, with its console output. */
-function resultContent(result: unknown, logs: string[], footer: string): CallToolResult['content'] {
-  const images: { data: string; mimeType: string }[] = [];
+/**
+ * The tool content for a value the plugin code returned, with its console output. A batch passes
+ * one `images` list for all its jobs, so the image cap holds per tool call.
+ */
+function resultContent(
+  result: unknown,
+  logs: string[],
+  footer: string,
+  images: { data: string; mimeType: string }[] = [],
+  maxChars = MAX_RESULT_CHARS,
+): CallToolResult['content'] {
+  const first = images.length;
   const cleaned = extractImages(result, images);
   let body = cleaned === null || cleaned === undefined ? 'null' : JSON.stringify(cleaned, null, 2);
-  if (body.length > MAX_RESULT_CHARS) body = `${body.slice(0, MAX_RESULT_CHARS)}\n… (truncated; return less data)`;
+  if (body.length > maxChars) body = `${body.slice(0, maxChars)}\n… (truncated; return less data)`;
   const content: CallToolResult['content'] = [text(body)];
   if (logs.length) content.push(text(`console:\n${logs.join('\n')}`));
   content.push(text(footer));
-  for (const img of images) content.push(image(img.data, img.mimeType));
+  for (const img of images.slice(first)) content.push(image(img.data, img.mimeType));
   return content;
 }
 
@@ -66,9 +76,26 @@ function ranIn(plugin: PluginInfo | undefined): string {
   return ` in "${plugin.fileName}"${plugin.pageName ? `, page "${plugin.pageName}"` : ''}`;
 }
 
+/** get_job's answer for a job of a use_figma_batch call, from this session's registry. */
+function batchJobContent(job: BatchJob): CallToolResult {
+  const status = text(JSON.stringify(batchJobSummary(job), null, 2));
+  const outcome = job.outcome;
+  if (!outcome) {
+    const where = job.status === 'queued' ? ' It waits in this session behind earlier jobs of its batch for the same file.' : '';
+    return { content: [status, text(`Job ${job.id} has not finished yet.${where} Check again later (waitMs lets this call wait for it). Do not run the same code again meanwhile.`)] };
+  }
+  if (outcome.dropped) {
+    return { content: [status, text(`Job ${job.id} ${outcome.ok ? 'finished' : 'failed'}, but its result is no longer kept (this session keeps the results of the last 50 batch jobs). Inspect the file instead.`)] };
+  }
+  if (!outcome.ok) return { isError: true, content: [status, text(errorText(outcome.error?.message ?? 'Unknown error', outcome.error?.stack, outcome.logs))] };
+  return { content: [status, ...resultContent(outcome.result, outcome.logs, `Job ${job.id} ran${ranIn(job.plugin)}.`)] };
+}
+
 export function registerWriteTools(server: McpServer, deps: ToolDeps) {
   const useFigma = toolName(deps.config.toolPrefix, 'use_figma');
+  const useFigmaBatch = toolName(deps.config.toolPrefix, 'use_figma_batch');
   const getJob = toolName(deps.config.toolPrefix, 'get_job');
+  const batches = new BatchJobs();
 
   server.registerTool(
     useFigma,
@@ -121,9 +148,9 @@ export function registerWriteTools(server: McpServer, deps: ToolDeps) {
     {
       title: 'Get job',
       description:
-        `Check a ${useFigma} call by its job ID: whether it is still queued or running, and its result or error once it has finished. ` +
-        `Use it when ${useFigma} timed out or lost its connection (the error names the job ID) instead of running the same code again, which could apply the changes twice. ` +
-        'Without jobId, lists the recent jobs in the file (newest first). The plugin keeps the last 40 jobs, and the results of the last 10, until it is closed.',
+        `Check a ${useFigma} or ${useFigmaBatch} job by its job ID: whether it is still queued or running, and its result or error once it has finished. ` +
+        `Use it when ${useFigma} timed out or lost its connection (the error names the job ID) instead of running the same code again, which could apply the changes twice, and to collect the results of a ${useFigmaBatch} call made with wait: false. ` +
+        'Without jobId, lists the recent jobs in the file (newest first). The plugin keeps the last 40 jobs, and the results of the last 10, until it is closed; this session also keeps the results of its last 50 batch jobs.',
       inputSchema: {
         fileKey: z.string().min(1).describe('The key of the Figma file the job ran in.'),
         jobId: z.string().min(1).optional().describe(`The job ID from a ${useFigma} result or error. Omit to list recent jobs.`),
@@ -141,8 +168,20 @@ export function registerWriteTools(server: McpServer, deps: ToolDeps) {
       if (!deps.bridge) return fail(`The plugin bridge is disabled (FIGMA_BRIDGE=off), so ${getJob} is unavailable.`);
       const t = target(args.fileKey);
       const waitMs = args.waitMs ?? 0;
-      const { result, plugin } = await deps.bridge.request(t.fileKey, 'job', { id: args.jobId, waitMs }, waitMs + 10_000);
-      if (!args.jobId) return { content: [text(JSON.stringify(result, null, 2))] };
+      // Batch jobs are answered from this session's registry, unless their reply said the plugin
+      // may still be running them (a timeout or a dropped connection).
+      const local = args.jobId ? batches.get(args.jobId) : undefined;
+      if (local && !local.pluginJobId) {
+        await waitFor(local, waitMs);
+        if (!local.pluginJobId) return batchJobContent(local);
+      }
+      const jobId = local?.pluginJobId ?? args.jobId;
+      const { result, plugin } = await deps.bridge.request(t.fileKey, 'job', { id: jobId, waitMs }, waitMs + 10_000);
+      if (!args.jobId) {
+        const waiting = batches.pending(t.fileKey).filter((j) => j.status === 'queued');
+        const list = waiting.length ? { ...(result as object), waitingInThisSession: waiting.map(batchJobSummary) } : result;
+        return { content: [text(JSON.stringify(list, null, 2))] };
+      }
       const { job, outcome } = result as {
         job: { id: string; status: string; timedOut?: boolean };
         outcome: { ok: boolean; result?: unknown; logs?: string[]; error?: { message: string; stack?: string }; dropped?: boolean } | null;
@@ -158,4 +197,6 @@ export function registerWriteTools(server: McpServer, deps: ToolDeps) {
       return { content: [status, ...resultContent(outcome.result, outcome.logs ?? [], `Job ${job.id} ran${ranIn(plugin)}.`)] };
     }),
   );
+
+  registerBatchTool(server, deps, batches, { resultContent, errorText, ranIn, maxResultChars: MAX_RESULT_CHARS });
 }

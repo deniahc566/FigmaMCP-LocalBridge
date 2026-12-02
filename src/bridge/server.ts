@@ -66,6 +66,8 @@ export interface ExecuteOptions {
   /** Values served by figma.clientStorage.getAsync during this run (helper libraries). */
   storage?: Record<string, unknown>;
   description?: string;
+  /** The job ID to give the request (a UUID). Defaults to a new one. */
+  id?: string;
 }
 
 /** Features of this server build that relay peers may rely on. */
@@ -595,7 +597,8 @@ export class PluginBridge {
     }
   }
 
-  private pick(fileKey?: string): PluginInfo {
+  /** The plugin connection that requests for fileKey go to; throws a BridgeError that says why there is none. */
+  pick(fileKey?: string): PluginInfo {
     if (this.mode === 'waiting') {
       throw new BridgeError(
         this.secret
@@ -627,21 +630,27 @@ export class PluginBridge {
     if (opts.exclusive === false) params.exclusive = false;
     if (opts.description) params.description = opts.description;
     if (opts.storage && Object.keys(opts.storage).length) params.storage = opts.storage;
-    return this.request(fileKey, 'execute', params, timeoutMs);
+    return this.request(fileKey, 'execute', params, timeoutMs, opts.id);
   }
 
   /**
    * Send one request to the plugin open in fileKey. timeoutMs is how long the plugin may take; the
    * reply gets a little longer to arrive. Methods other than plain "execute" need the plugin
-   * feature that provides them. `id` is the plugin's job ID when it is known.
+   * feature that provides them. `id` in the result is the plugin's job ID when it is known; `id` in
+   * the arguments chooses it (an older host replaces it with its own).
    */
-  async request(fileKey: string | undefined, method: string, params: Record<string, unknown>, timeoutMs: number): Promise<ExecuteResult & { id?: string }> {
+  async request(
+    fileKey: string | undefined,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    id: string = randomUUID(),
+  ): Promise<ExecuteResult & { id?: string }> {
     let plugin = this.pick(fileKey);
     if (this.relay && !this.relay.features.includes('call') && plugin.features === undefined) plugin = await this.probe(this.relay, plugin);
     if (method === 'upload') this.requireFeature(plugin, 'upload', 'uploads');
     else if (method !== 'execute') this.requireFeature(plugin, 'jobs', 'job tracking');
     else if (params.storage) this.requireFeature(plugin, 'storage', 'helper libraries (libs)');
-    const id = randomUUID();
     if (this.relay) {
       const { jobId, ...res } = await this.requestViaRelay(this.relay, plugin, id, method, params, timeoutMs);
       return { id: jobId, ...res };
