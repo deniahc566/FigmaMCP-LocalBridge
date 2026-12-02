@@ -1,6 +1,6 @@
 {
   "name": "figma-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Self-hosted Figma MCP server that mirrors the official Figma MCP tool interface, backed by the Figma REST API and a companion plugin bridge.",
   "type": "module",
   "bin": {

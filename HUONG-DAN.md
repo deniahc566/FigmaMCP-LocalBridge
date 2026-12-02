@@ -26,7 +26,7 @@ Vì sao không dùng thẳng Figma MCP chính thức:
 
 - **Giới hạn lượt gọi.** Với gói Starter hoặc ghế View/Collab, Figma MCP chính thức cho rất ít lượt gọi và hết rất nhanh.
 - **REST API bị chặn khi dùng quá.** REST API của Figma giới hạn theo token. Khi vượt giới hạn, Figma có thể chặn đọc file trong **nhiều ngày** (ví dụ `429 … Retry after 397698s`).
-- **Local Bridge đọc và ghi qua plugin.** Khi plugin "Figma MCP Bridge" đang mở trong file, mọi thao tác đọc đi qua Plugin API ngay trong Figma desktop và **không tốn quota REST**. Thao tác ghi (`use_figma`) luôn đi qua plugin.
+- **Local Bridge đọc và ghi qua plugin.** Khi plugin "Figma MCP Bridge" đang mở trong file, mọi thao tác đọc đi qua Plugin API ngay trong Figma desktop và **không tốn quota REST**. Thao tác ghi (`use_figma`) luôn đi qua plugin. `use_figma_batch` gửi nhiều lệnh trong một lần gọi và chạy cùng lúc trên nhiều file.
 
 Hai server có thể chạy song song: tool chính thức không có tiền tố, tool của bridge có tiền tố `figma_local_`, nên không trùng tên.
 
@@ -77,7 +77,7 @@ Chi tiết đáng chú ý:
 - Code được thử như **một biểu thức** trước (`figma.currentPage.name` tự trả về giá trị), nếu không được thì chạy như **thân hàm** có `return`.
 - Kết quả được chuyển thành JSON: node trở thành `{id, name, type}`; byte từ `exportAsync()` được đổi sang base64, và server trả PNG/JPEG về như **ảnh xem được**, SVG như văn bản.
 - Khi có nhiều file cùng mở plugin, server chọn đúng file theo `fileKey`. Nếu chỉ có một kết nối mà plugin không đọc được file key, server coi đó là file đích.
-- **Hàng đợi:** các lệnh `use_figma` và `upload_assets` chạy lần lượt theo thứ tự đến, nên hai lệnh gửi cùng lúc không chen nhau ở các `await`. Các lệnh đọc nội bộ (screenshot, metadata, biến…) không phải chờ sau hàng đợi.
+- **Hàng đợi:** các lệnh `use_figma` và `upload_assets` chạy lần lượt theo thứ tự đến, nên hai lệnh gửi cùng lúc không chen nhau ở các `await`. Các lệnh đọc nội bộ (screenshot, metadata, biến…) không phải chờ sau hàng đợi. Mỗi file có hàng đợi riêng, nên `use_figma_batch` chạy được song song các lệnh của những file khác nhau (mục 6.7).
 - **Job:** mỗi lệnh có một mã job (in ở cuối kết quả). Khi lệnh quá thời gian, plugin không dừng được code đang chạy; nó trả lỗi kèm mã job, chạy tiếp, rồi giữ kết quả. Dùng `get_job` để xem kết quả thay vì chạy lại. Hàng đợi chuyển sang lệnh kế tiếp ngay khi lệnh trước quá thời gian, để một lệnh treo không chặn mọi thứ.
 
 ### 2.3. Luồng đọc: ưu tiên plugin, dự phòng REST
@@ -137,7 +137,8 @@ Tên dưới đây đã bỏ tiền tố. Khi gọi, dùng `figma_local_<tên>`.
 | `search_design_system` | plugin → REST | Tìm component, style, biến trong file (kể cả biến từ thư viện đã bật); tìm cả thư viện team khi đặt `FIGMA_TEAM_ID`. |
 | `get_libraries` | REST (một phần qua plugin) | Thư viện file đang dùng, những gì file publish, và (khi có `FIGMA_TEAM_ID`) thư viện team có thể thêm, có phân trang. |
 | `use_figma` | plugin | Chạy JavaScript với biến `figma` để tạo, sửa, kiểm tra bất cứ thứ gì: frame, component, variant, biến, style, text, auto layout, ảnh, cả màn hình. Dùng được cho file design và FigJam. Tham số `libs` nạp thư viện hàm từ thư mục thư viện (mục 6.4). |
-| `get_job` | plugin | Xem trạng thái và kết quả của một lệnh theo mã job, kể cả lệnh đã quá thời gian hoặc mất kết nối giữa chừng. Không truyền `jobId` thì liệt kê các job gần đây. `waitMs` cho phép chờ job chạy xong. |
+| `use_figma_batch` | plugin | Tối đa 20 lệnh `use_figma` trong một lần gọi, mỗi lệnh có `fileKey`, `code`, `description` riêng, thêm `libs` và `timeoutMs` nếu cần. Lệnh cho các file khác nhau chạy cùng lúc; lệnh cho cùng một file chạy lần lượt theo thứ tự đã cho. Một lệnh lỗi không làm dừng các lệnh khác. `wait: false` trả mã job ngay, lấy kết quả sau bằng `get_job` (mục 6.7). |
+| `get_job` | plugin | Xem trạng thái và kết quả của một lệnh `use_figma` hoặc `use_figma_batch` theo mã job, kể cả lệnh đã quá thời gian hoặc mất kết nối giữa chừng. Không truyền `jobId` thì liệt kê các job gần đây. `waitMs` cho phép chờ job chạy xong. |
 | `upload_assets` | plugin | Đưa file PNG, JPEG, GIF, SVG trên máy vào Figma. Có `nodeId` thì ảnh thành fill của layer đó; không có thì tạo layer mới đúng kích thước ảnh, đặt bên phải nội dung có sẵn. SVG thành vector sửa được. Trả về `imageHash` để dùng lại. |
 | `whoami` | REST + plugin | Người dùng đã xác thực, kiểu xác thực, tiền tố tool, chế độ bridge, các file đang mở plugin (trang, vùng chọn, phiên bản plugin, Figma có đang hiển thị không, lệnh đang chạy) và danh sách thư viện hàm. |
 
@@ -147,6 +148,7 @@ Tên dưới đây đã bỏ tiền tố. Khi gọi, dùng `figma_local_<tên>`.
 - **Không đụng hàng với server khác.** Chạy song song với Figma MCP chính thức hoặc server Figma khác. Muốn dùng tên gốc không tiền tố thì đặt `FIGMA_TOOL_PREFIX=` (rỗng).
 - **Prompt và skill viết cho tool chính thức vẫn dùng được**, agent chỉ cần gọi bản có tiền tố.
 - **Nhiều phiên dùng chung một cửa sổ plugin** (xem mục 2.4).
+- **Sửa nhiều file cùng lúc.** `use_figma_batch` nhận nhiều lệnh cho nhiều file trong một lần gọi và chạy song song các file khác nhau (mục 6.7).
 - **Không cần token để ghi.** `use_figma` và các thao tác đọc qua plugin chạy được mà không cần token. Token chỉ cần cho đường REST và `whoami`.
 - **Có thể gọi tool từ script** mà không cần agent, xem [`examples/call-tool.mjs`](examples/call-tool.mjs).
 
@@ -431,6 +433,29 @@ node examples/call-tool.mjs use_figma '{"fileKey":"<FILE_KEY>","code":"return fi
 
 Trong PowerShell, đặt JSON trong dấu nháy đơn như trên; trong `cmd.exe` phải thoát dấu nháy kép. Cách này hợp để chạy hàng loạt kịch bản dựng design system mà không tốn lượt của agent.
 
+### 6.7. Nhiều lệnh cho nhiều file cùng lúc (`use_figma_batch`)
+
+Claude Code và các MCP client khác chạy các lệnh ghi lần lượt từng lệnh một, nên hai lệnh `use_figma` cho hai file khác nhau vẫn không chạy cùng lúc, kể cả khi agent gửi chúng cùng nhau. `use_figma_batch` nhận cả danh sách lệnh (job) trong một lần gọi:
+
+```json
+{
+  "jobs": [
+    { "fileKey": "<FILE_A>", "code": "…", "description": "Dựng màn hình đăng nhập" },
+    { "fileKey": "<FILE_B>", "code": "…", "description": "Đổi tên token màu", "libs": ["app_lib"] },
+    { "fileKey": "<FILE_A>", "code": "…", "description": "Thêm trạng thái lỗi" }
+  ]
+}
+```
+
+- **Khác file thì chạy cùng lúc, cùng file thì chạy theo thứ tự.** Lệnh cho các file khác nhau chạy song song. Lệnh cho cùng một file chạy lần lượt theo đúng thứ tự trong danh sách: lệnh sau chỉ được gửi khi lệnh trước đã trả kết quả, nên `timeoutMs` của mỗi lệnh chỉ tính thời gian chạy của chính nó. Mỗi lệnh là một bước Undo.
+- **Một lệnh lỗi không làm dừng các lệnh khác**, kể cả các lệnh sau trong cùng file. Nếu một lệnh cần thứ mà lệnh trước tạo ra, hãy cho nó kiểm tra trước, hoặc gộp hai việc vào một lệnh.
+- Lệnh cho file chưa mở plugin, hoặc có `libs` không nạp được, báo lỗi ngay và không chạy.
+- **Kết quả** bắt đầu bằng một bản tóm tắt dạng JSON (`ok`, `failed`, `files`, `ms`, và với từng lệnh: `index`, `ok`, `jobId`, `ms` là thời gian chạy, `fileKey`, `fileName`, `description`, `error`), sau đó là kết quả hoặc lỗi của từng lệnh giống như `use_figma`. Ảnh PNG/JPEG export trả về dạng ảnh, tối đa **5 ảnh cho cả lần gọi**. Kết quả của mỗi lệnh bị cắt sau 100.000 ký tự chia cho số lệnh (ít nhất 10.000 ký tự).
+- **Không chờ kết quả:** đặt `wait: false` để nhận ngay danh sách mã job trong khi các lệnh vẫn chạy tiếp. Sau đó gọi `get_job` với `fileKey` và `jobId` của từng lệnh (thêm `waitMs` để chờ). Server tự giữ kết quả của 50 lệnh batch gần nhất, nên cách này dùng được cả khi plugin chỉ còn giữ 10 kết quả gần nhất. Lệnh còn chờ sau các lệnh trước của cùng file có trạng thái `queued`; `get_job` không có `jobId` liệt kê các lệnh đó trong `waitingInThisSession`.
+- **Khi nào vẫn cần nhiều lần gọi:** một batch là một lượt gồm các lệnh độc lập. Việc nhiều bước, trong đó bước sau phải đọc kết quả bước trước rồi mới viết được code, vẫn cần một lần gọi cho mỗi bước. Muốn làm việc như vậy trên nhiều file cùng lúc, hãy giao mỗi file cho một agent riêng (subagent).
+
+Ví dụ yêu cầu cho agent: "Dùng figma_local_use_figma_batch đổi màu nút chính thành #0057B8 trong ba file A, B, C cùng lúc."
+
 ---
 
 ## 7. Giới hạn
@@ -455,6 +480,7 @@ Trong PowerShell, đặt JSON trong dấu nháy đơn như trên; trong `cmd.exe
 | Độ dài `code` mỗi lệnh `use_figma` | Tối đa **50.000 ký tự** (thư viện trong `libs` không tính, tối đa 32 MB mỗi lệnh) |
 | Kết quả trả về | Cắt sau **100.000 ký tự**; tối đa **5 ảnh** mỗi lệnh; JSON lồng tối đa 12 cấp, mảng tối đa 5.000 phần tử |
 | Timeout `use_figma` | Mặc định **60 giây**, tối đa **300 giây** (`timeoutMs`). Thời gian chờ trong hàng đợi cũng tính vào đây |
+| `use_figma_batch` | Tối đa **20 lệnh** mỗi lần gọi; tối đa **5 ảnh** cho cả lần gọi; kết quả mỗi lệnh cắt sau 100.000 ký tự chia cho số lệnh (ít nhất 10.000); server giữ kết quả của **50** lệnh batch gần nhất cho `get_job` |
 | Timeout đọc qua plugin | 90 giây cho dữ liệu, **25 giây** cho render (ảnh, export) |
 | Job plugin giữ lại | **40** job gần nhất, kết quả của **10** job gần nhất; mất khi đóng plugin |
 | `upload_assets` | Tối đa **60 file** mỗi lệnh, **20 MB** mỗi file |
@@ -558,7 +584,7 @@ npm test
 Lệnh này build rồi chạy:
 
 - `test/codegen.test.mjs`: phân tích URL, sinh code layout/text/asset/biến, và XML metadata trên một design mẫu.
-- `test/e2e.test.mjs`: khởi động server thật qua stdio với REST API giả, chạy `plugin/code.js` thật trên biến `figma` giả, chuyển tiếp qua WebSocket giống `ui.html`. Kiểm tra đọc qua plugin không gọi REST, dự phòng sang REST khi plugin không đọc được, render báo lỗi ngay khi Figma bị ẩn, hàng đợi, job và `get_job`, thư viện `libs`, `upload_assets`, và cơ chế relay (gọi qua relay kể cả `libs`/`get_job`, từ chối peer sai secret, relay chiếm cổng khi host tắt).
+- `test/e2e.test.mjs`: khởi động server thật qua stdio với REST API giả, chạy `plugin/code.js` thật trên biến `figma` giả, chuyển tiếp qua WebSocket giống `ui.html`. Kiểm tra đọc qua plugin không gọi REST, dự phòng sang REST khi plugin không đọc được, render báo lỗi ngay khi Figma bị ẩn, hàng đợi, job và `get_job`, thư viện `libs`, `upload_assets`, `use_figma_batch` trên hai plugin giả có file key khác nhau (lệnh khác file chạy chồng thời gian, lệnh cùng file giữ thứ tự, một lệnh lỗi không chặn lệnh khác, `wait: false` lấy kết quả qua `get_job`, giới hạn 5 ảnh), và cơ chế relay (gọi qua relay kể cả `libs`/`get_job`, từ chối peer sai secret, relay chiếm cổng khi host tắt).
 - `test/naming.test.mjs`: tiền tố tên tool (mặc định, rỗng, tùy chỉnh, không hợp lệ).
 
 Dùng `npm run dev` để build lại tự động khi sửa `src/`.

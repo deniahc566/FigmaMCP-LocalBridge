@@ -227,6 +227,7 @@ Rules for code that runs through the Local Bridge. **[bridge]** marks behaviour 
 | `code` per call | 50,000 characters (libraries excluded; up to 32 MB of libraries per call) |
 | Result | cut at 100,000 characters; max 5 inline images; JSON depth 12; arrays 5,000 items |
 | `use_figma` timeout | 60 s default, 300 s max; queue waiting counts toward it |
+| `use_figma_batch` | 20 jobs per call; 5 images per call in all; each job's result cut at 100,000 characters / number of jobs (at least 10,000); the server keeps the results of its last 50 batch jobs for `get_job` |
 | Plugin reads / renders | 90 s / 25 s; while Figma is hidden or an export is stuck > 20 s, renders are drawn from SVG exports (20 s limit); older plugins refuse them at once |
 | Jobs kept | last 40 (results of the last 10), until the plugin is closed |
 | `upload_assets` | 60 files per call, 20 MB each, bitmaps ≤ 4096 px per side |

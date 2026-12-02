@@ -13,7 +13,7 @@ import { registerUploadTools } from './tools/upload.js';
 import { registerWriteTools } from './tools/write.js';
 
 export const SERVER_NAME = 'figma-mcp';
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.4.0';
 
 function instructions(prefix: string): string {
   const n = (base: ToolBase) => toolName(prefix, base);
@@ -31,7 +31,8 @@ READ (Figma REST API, needs FIGMA_ACCESS_TOKEN):
 
 WRITE (companion plugin, needs the "Figma MCP Bridge" plugin running in the file in Figma desktop):
 - ${n('use_figma')}: run Plugin API JavaScript in the open file to create or edit anything. Calls run one at a time in order. Pass \`libs\` to load helper libraries from the library folder (see ${n('whoami')}).
-- ${n('get_job')}: a ${n('use_figma')} call that timed out keeps running in Figma; read its result here before re-running anything.
+- ${n('use_figma_batch')}: several ${n('use_figma')} jobs in one call. Jobs for different files run at the same time; jobs for the same file run in order. With wait: false it returns job IDs at once.
+- ${n('get_job')}: a ${n('use_figma')} call that timed out keeps running in Figma; read its result here before re-running anything. Also collects ${n('use_figma_batch')} results.
 - ${n('upload_assets')}: put PNG, JPEG, GIF or SVG files from this computer into the file (as a layer's fill or new layers).
 Renders (screenshots, exports) work even while Figma is hidden, minimized or covered, or the file is in a background tab: the plugin then exports SVG and the server draws it to PNG (noted as "drawn from an SVG export"; background blur and some blend modes may differ). Plugin builds older than 0.3.0 fail at once with a hint instead.
 

@@ -20,7 +20,7 @@ async function toolNames(env) {
 test('defaults to the figma_local_ prefix', async () => {
   const { names } = await toolNames({});
   assert.ok(names.every((n) => n.startsWith('figma_local_')), names.join(', '));
-  assert.equal(names.length, 13);
+  assert.equal(names.length, 14);
 });
 
 test('an empty prefix restores the official tool names', async () => {
@@ -34,6 +34,7 @@ test('a custom prefix is applied to names and cross-references', async () => {
   const { names, tools } = await toolNames({ FIGMA_TOOL_PREFIX: 'acme_' });
   assert.ok(names.includes('acme_search_design_system'));
   assert.match(tools.find((t) => t.name === 'acme_get_libraries').description, /scope acme_search_design_system via includeLibraryKeys/);
+  assert.match(tools.find((t) => t.name === 'acme_use_figma_batch').description, /Run several acme_use_figma jobs .* collect each result with acme_get_job/);
 });
 
 test('rejects prefixes with characters tool names cannot hold', () => {

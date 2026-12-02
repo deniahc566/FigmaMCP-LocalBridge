@@ -13,6 +13,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import WebSocket from 'ws';
 
 const FILE_KEY = 'TESTFILEKEY1234567890ab';
+/** A second open file, for batches that span files. */
+const FILE_KEY_2 = 'SECONDFILEKEY1234567890';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
 const BRIDGE_PORT = 38900 + Math.floor(Math.random() * 90);
@@ -94,8 +96,12 @@ function startApi() {
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(srv)));
 }
 
-/** Run plugin/code.js with a mocked figma global and relay it to the bridge like ui.html. */
-async function startFakePlugin(port = BRIDGE_PORT, transform = (code) => code) {
+/**
+ * Run plugin/code.js with a mocked figma global and relay it to the bridge like ui.html. `transform`
+ * edits the plugin source first (e.g. to play an older build). Each call is one more open file;
+ * `file` picks its key and name.
+ */
+async function startFakePlugin(port = BRIDGE_PORT, transform = (code) => code, file = { key: FILE_KEY, name: 'Shop UI' }) {
   const src = transform(readFileSync(new URL('../plugin/code.js', import.meta.url), 'utf8'));
   let toUi = () => {};
   const vars = {
@@ -202,7 +208,7 @@ async function startFakePlugin(port = BRIDGE_PORT, transform = (code) => code) {
     ui: { postMessage: (m) => toUi(m), onmessage: null },
     on() {},
     root: {
-      name: 'Shop UI',
+      name: file.name,
       children: [
         { id: '0:1', name: 'Page 1', type: 'PAGE' },
         { id: '5:0', name: 'Components', type: 'PAGE' },
@@ -212,7 +218,7 @@ async function startFakePlugin(port = BRIDGE_PORT, transform = (code) => code) {
       ],
     },
     editorType: 'figma',
-    fileKey: FILE_KEY,
+    fileKey: file.key,
     currentUser: { id: 'u1', name: 'Dev' },
     currentPage: page,
     viewport: { center: { x: 500, y: 300 } },
@@ -348,6 +354,7 @@ test('exposes the official tools under the figma_local_ prefix', async () => {
       'search_design_system',
       'upload_assets',
       'use_figma',
+      'use_figma_batch',
       'whoami',
     ].map((n) => P + n),
   );
@@ -630,6 +637,130 @@ test('a call that times out keeps running, and get_job returns its result', asyn
   assert.match(texts(unknown)[0], /has no job/);
 });
 
+/** Plugin code that waits `ms` and reports when it ran, in which file and as which job. */
+const timed = (tag, ms) =>
+  `const start = Date.now(); await new Promise((r) => setTimeout(r, ${ms})); return { tag: '${tag}', file: figma.fileKey, job: mcp.jobId, start, end: Date.now() };`;
+/** The text block right after each "Job N of M" header of a batch result: its value or error. */
+const jobBlocks = (res) => {
+  const t = texts(res);
+  return t.flatMap((s, i) => (/^Job \d+ of \d+: /.test(s) ? [t[i + 1]] : []));
+};
+const SECOND_FILE = { key: FILE_KEY_2, name: 'Checkout UI' };
+async function closePlugin(p) {
+  p.ws.close();
+  await once(p.ws, 'close');
+  await new Promise((r) => setTimeout(r, 100));
+}
+
+test('use_figma_batch runs jobs for different files at the same time and keeps order within a file', async () => {
+  const second = await startFakePlugin(BRIDGE_PORT, undefined, SECOND_FILE);
+  try {
+    const res = await call('use_figma_batch', {
+      jobs: [
+        { fileKey: FILE_KEY, code: timed('a1', 400), description: 'a1 slow' },
+        { fileKey: FILE_KEY_2, code: timed('b1', 400), description: 'b1 slow' },
+        { fileKey: FILE_KEY, code: timed('a2', 50), description: 'a2 after a1' },
+        { fileKey: `https://www.figma.com/design/${FILE_KEY_2}/Checkout`, code: "console.log('b2 here'); throw new Error('b2 broke');", description: 'b2 fails' },
+        { fileKey: FILE_KEY_2, code: timed('b3', 50), description: 'b3 still runs' },
+      ],
+    });
+    assert.ok(!res.isError, texts(res).join('\n'));
+    const summary = JSON.parse(texts(res)[0]);
+    assert.deepEqual([summary.ok, summary.failed, summary.files], [4, 1, 2]);
+    assert.deepEqual(
+      summary.jobs.map((j) => [j.index, j.ok, j.fileName]),
+      [
+        [1, true, 'Shop UI'],
+        [2, true, 'Checkout UI'],
+        [3, true, 'Shop UI'],
+        [4, false, 'Checkout UI'],
+        [5, true, 'Checkout UI'],
+      ],
+    );
+    assert.match(summary.jobs[3].error, /b2 broke/);
+    assert.ok(summary.jobs[0].ms >= 390, `a1 took ${summary.jobs[0].ms}ms`);
+
+    const [a1, b1, a2, b2, b3] = jobBlocks(res);
+    const [A1, B1, A2, B3] = [a1, b1, a2, b3].map((b) => JSON.parse(b));
+    assert.deepEqual([A1.file, B1.file, A2.file, B3.file], [FILE_KEY, FILE_KEY_2, FILE_KEY, FILE_KEY_2]);
+    // Different files overlap in time; the same file runs in the order given.
+    assert.ok(A1.start < B1.end && B1.start < A1.end, `a1 ${A1.start}-${A1.end} and b1 ${B1.start}-${B1.end} should overlap`);
+    assert.ok(A2.start >= A1.end, 'a2 starts after a1 ends');
+    assert.ok(B3.start >= B1.end, 'b3 starts after b1 ends, although b2 failed in between');
+    assert.ok(summary.ms < 850, `the batch took ${summary.ms}ms; run one after another it takes at least 900ms`);
+    // The batch's job IDs are the plugin's.
+    assert.deepEqual([A1.job, B1.job, A2.job, B3.job], [0, 1, 2, 4].map((i) => summary.jobs[i].jobId));
+    assert.match(b2, /^Error: b2 broke/);
+    assert.match(b2, /console:\nb2 here/);
+    assert.match(b2, /Failed in "Checkout UI", page "Page 1" as job [0-9a-f-]{36} after \d\.\d\ds\.$/);
+    assert.match(texts(res).join('\n'), /Ran in "Shop UI", page "Page 1" as job [0-9a-f-]{36} in 0\.\d\ds\./);
+  } finally {
+    await closePlugin(second);
+  }
+});
+
+test('use_figma_batch with wait: false returns job IDs at once, and get_job collects the results', async () => {
+  const second = await startFakePlugin(BRIDGE_PORT, undefined, SECOND_FILE);
+  try {
+    const started = Date.now();
+    const res = await call('use_figma_batch', {
+      wait: false,
+      jobs: [
+        { fileKey: FILE_KEY, code: timed('x', 700), description: 'x slow' },
+        { fileKey: FILE_KEY_2, code: 'return mcp.libs.demo_data.color', description: 'y with libs', libs: ['demo_data'] },
+        { fileKey: FILE_KEY, code: "return 'after x'", description: 'z after x' },
+        { fileKey: 'OTHERFILEKEY1234567890ab', code: '1', description: 'no plugin' },
+        { fileKey: FILE_KEY, code: '1', description: 'missing lib', libs: ['nope'] },
+      ],
+    });
+    assert.ok(Date.now() - started < 600, 'returns before the slow job finishes');
+    assert.ok(!res.isError, texts(res).join('\n'));
+    const out = JSON.parse(texts(res)[0]);
+    assert.deepEqual([out.started, out.failed], [3, 2]);
+    const [x, y, z, none, nolib] = out.jobs;
+    assert.deepEqual([x.status, y.status, z.status, none.status, nolib.status], ['running', 'running', 'queued', 'failed', 'failed']);
+    assert.match(none.error, /No connected plugin is running in file OTHERFILEKEY/);
+    assert.match(nolib.error, /No helper library matches "nope"/);
+    assert.match(texts(res)[1], /figma_local_get_job/);
+
+    // z waits in this session behind x, so it shows up as queued here.
+    const early = await call('get_job', { fileKey: FILE_KEY, jobId: z.jobId });
+    assert.ok(!early.isError, texts(early).join('\n'));
+    assert.equal(JSON.parse(texts(early)[0]).status, 'queued');
+    assert.match(texts(early)[1], /waits in this session behind earlier jobs/);
+    const list = JSON.parse(texts(await call('get_job', { fileKey: FILE_KEY }))[0]);
+    assert.ok(list.waitingInThisSession.some((j) => j.id === z.jobId), JSON.stringify(list));
+    assert.ok(list.jobs.some((j) => j.id === x.jobId && j.status === 'running'), 'the plugin knows the running job by its batch job ID');
+
+    const zDone = await call('get_job', { fileKey: FILE_KEY, jobId: z.jobId, waitMs: 5000 });
+    assert.equal(JSON.parse(texts(zDone)[0]).status, 'done');
+    assert.equal(texts(zDone)[1], '"after x"');
+    assert.match(texts(zDone)[2], /^Job [0-9a-f-]{36} ran in "Shop UI"/);
+    const xDone = await call('get_job', { fileKey: FILE_KEY, jobId: x.jobId });
+    assert.equal(JSON.parse(texts(xDone)[1]).job, x.jobId);
+    const yDone = await call('get_job', { fileKey: FILE_KEY_2, jobId: y.jobId, waitMs: 5000 });
+    assert.equal(texts(yDone)[1], '"#EE0033"');
+    const failed = await call('get_job', { fileKey: FILE_KEY, jobId: nolib.jobId });
+    assert.equal(failed.isError, true);
+    assert.match(texts(failed)[1], /No helper library matches "nope"/);
+  } finally {
+    await closePlugin(second);
+  }
+});
+
+test('use_figma_batch returns at most 5 images per call across its jobs', async () => {
+  const code = "const n = await figma.getNodeByIdAsync('1:2'); return [await n.exportAsync({ format: 'PNG' }), await n.exportAsync({ format: 'PNG' })];";
+  const res = await call('use_figma_batch', { jobs: [1, 2, 3].map((i) => ({ fileKey: FILE_KEY, code, description: `two exports ${i}` })) });
+  assert.ok(!res.isError, texts(res).join('\n'));
+  assert.equal(res.content.filter((c) => c.type === 'image').length, 5);
+  const third = JSON.parse(jobBlocks(res)[2]);
+  assert.match(third[0].note, /returned as image #5/);
+  assert.equal(third[1].base64, PNG.toString('base64'), 'past the cap, bytes stay in the text');
+  // Each job's images follow its own text.
+  const kinds = res.content.map((c) => (c.type === 'image' ? 'img' : /^Job \d/.test(c.text) ? 'job' : 'txt'));
+  assert.deepEqual(kinds.filter((k) => k !== 'txt'), ['job', 'img', 'img', 'job', 'img', 'img', 'job', 'img']);
+});
+
 test('upload_assets turns files into image fills and SVG layers', async () => {
   const before = plugin.figma.images.length;
   const res = await call('upload_assets', {
@@ -845,6 +976,21 @@ test('relayed calls carry helper libraries, and their job IDs work with get_job'
   assert.equal(texts(job)[1], '"#EE0033"');
 });
 
+test('use_figma_batch works through a relay, with the same job IDs in the plugin', async () => {
+  const res = await callRelay('use_figma_batch', {
+    jobs: [
+      { fileKey: FILE_KEY, code: 'return mcp.libs.demo_data.color', description: 'relay batch libs', libs: ['demo_data'] },
+      { fileKey: FILE_KEY, code: 'return mcp.jobId', description: 'relay batch job id' },
+    ],
+  });
+  assert.ok(!res.isError, texts(res).join('\n'));
+  const summary = JSON.parse(texts(res)[0]);
+  assert.equal(summary.ok, 2);
+  const [color, id] = jobBlocks(res);
+  assert.equal(color, '"#EE0033"');
+  assert.equal(JSON.parse(id), summary.jobs[1].jobId);
+});
+
 test('the listening instance refuses relay peers without the secret', async () => {
   const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}`);
   await once(ws, 'open');
@@ -905,6 +1051,12 @@ test('a current instance works through a host from an older build', async () => 
     assert.ok(slowId, texts(slow)[0]);
     const late = await callPeer('get_job', { fileKey: FILE_KEY, jobId: slowId, waitMs: 5000 });
     assert.equal(texts(late)[1], '"late"');
+
+    // The old host gives the plugin its own job IDs, so get_job answers batch jobs from this session.
+    const batch = JSON.parse(texts(await callPeer('use_figma_batch', { wait: false, jobs: [{ fileKey: FILE_KEY, code: "return 'legacy batch'", description: 'legacy batch' }] }))[0]);
+    const got = await callPeer('get_job', { fileKey: FILE_KEY, jobId: batch.jobs[0].jobId, waitMs: 5000 });
+    assert.ok(!got.isError, texts(got).join('\n'));
+    assert.equal(texts(got)[1], '"legacy batch"');
 
     const up = JSON.parse(texts(await callPeer('upload_assets', { fileKey: FILE_KEY, assets: [{ path: path.join(uploadDir, 'photo.png') }] }))[0]);
     assert.equal(up.uploaded, 1);
