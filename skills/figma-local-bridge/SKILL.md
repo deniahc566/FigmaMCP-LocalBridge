@@ -103,7 +103,7 @@ Details and the definition of "done" per deliverable: [process-and-principles.md
 3. **Search the design system before drawing.** `figma_local_get_libraries`, then one `figma_local_search_design_system` call with one intent per query. Priority: local component → library component → create new. An empty local-variables list does not mean there are no tokens (library variables are not local).
 4. **Plan.** Sections, the component or token each uses, the product font (look up exact style names, never default to Inter). The design decisions come from Part A.
 5. **Build in small, re-runnable steps.**
-   - First call: create the wrapper frame in clear space and return its ID.
+   - First call: look for the wrapper on the page first (its plugin-data tag, else its exact name), because a timed-out earlier call may already have made it; create it in clear space only when it is missing, and return its ID.
    - Each later call: resolve the wrapper by ID, check whether its section exists (find by name inside the wrapper), build only what is missing, return `{ created, changed, counts }`.
    - One section or one small screen per call; keep scripts readable (about 250 lines). Put shared helpers in a library file and load them with `libs` instead of pasting them.
 6. **Verify** (one structural audit + one screenshot, then fix only what is broken and take one more screenshot). See section B5.
@@ -149,9 +149,22 @@ const L = await new AF('figma', await figma.clientStorage.getAsync('app_lib'))(f
 ## B3. Script skeleton
 
 ```js
-// 1. Resolve and validate every target before changing anything.
-const wrapper = await figma.getNodeByIdAsync('123:456');
-if (!wrapper || wrapper.type !== 'FRAME') return { error: 'wrapper missing', id: '123:456' };
+// 1. Find or create the top-level frame, and validate every target before changing anything.
+//    Later calls resolve it by ID. The first call looks on the page before creating:
+//    a timed-out earlier call may have made it already.
+const WRAPPER_ID = null; // '123:456' once the first call has returned it
+const page = figma.currentPage;
+let wrapper = WRAPPER_ID
+  ? await figma.getNodeByIdAsync(WRAPPER_ID)
+  : page.findChild((n) => n.type === 'FRAME' && n.getPluginData('wrapper') === 'Checkout'); // or the exact name
+if (WRAPPER_ID && (!wrapper || wrapper.type !== 'FRAME')) return { error: 'wrapper missing', id: WRAPPER_ID };
+if (!wrapper) {
+  wrapper = figma.createFrame();
+  wrapper.name = 'Checkout';
+  wrapper.setPluginData('wrapper', 'Checkout');
+  const right = page.children.reduce((m, n) => (n === wrapper ? m : Math.max(m, n.x + n.width)), 0);
+  wrapper.x = right + 200; wrapper.y = 0; // clear space, not (0,0)
+}
 
 // 2. Load what you need once (fonts, components, variables), in parallel.
 await Promise.all([{ family: 'Roboto', style: 'Regular' }, { family: 'Roboto', style: 'Medium' }].map((f) => figma.loadFontAsync(f)));

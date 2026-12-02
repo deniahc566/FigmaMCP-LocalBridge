@@ -29,10 +29,13 @@ Rules for code that runs through the Local Bridge. **[bridge]** marks behaviour 
    try { /* build; push every new node id */ }
    catch (e) { for (const id of created) (await figma.getNodeByIdAsync(id))?.remove(); throw e; }
    ```
-4. **Check before you create (idempotency).** A timed-out call may still finish, so a re-run must not duplicate.
+4. **Check before you create (idempotency).** A timed-out call may still finish, so a re-run must not duplicate. This holds for the first, top-level frame too: look on the page before `createFrame()`.
    ```js
    let sec = wrapper.findChild((n) => n.name === 'Section/Header');
    if (!sec) { sec = figma.createFrame(); sec.name = 'Section/Header'; wrapper.appendChild(sec); }
+   // top level: tag it when you create it, find it by the tag next time
+   let top = figma.currentPage.findChild((n) => n.type === 'FRAME' && n.getPluginData('wrapper') === 'Checkout');
+   if (!top) { top = figma.createFrame(); top.name = 'Checkout'; top.setPluginData('wrapper', 'Checkout'); }
    ```
 5. **Tag what you create when cleanup must be exact.** Plugin data is private to the bridge's plugin, travels with the file and is searchable. Never clean up by name prefix: it deletes the user's nodes.
    ```js
